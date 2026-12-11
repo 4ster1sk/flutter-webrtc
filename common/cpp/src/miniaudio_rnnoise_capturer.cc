@@ -4,17 +4,25 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wall"
 #pragma GCC diagnostic ignored "-Wextra"
+#elif defined(_MSC_VER)
+#pragma warning(push, 0)
 #endif
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio_rnnoise_capturer.h"
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace flutter_webrtc_plugin {
 
@@ -37,11 +45,38 @@ inline float ApplySoftLimiter(float v) {
   return v >= 0.0f ? compressed : -compressed;
 }
 
+std::string NativeDeviceIdString(ma_backend backend, const ma_device_id& id) {
+#if defined(__linux__)
+  if (backend == ma_backend_pulseaudio) {
+    return std::string(id.pulse);
+  }
+  if (backend == ma_backend_alsa) {
+    return std::string(id.alsa);
+  }
+#elif defined(_WIN32)
+  if (backend == ma_backend_wasapi) {
+    const wchar_t* wide = id.wasapi;
+    if (wide == nullptr || wide[0] == L'\0') return std::string();
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return std::string();
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, &out[0], needed, nullptr,
+                        nullptr);
+    return out;
+  }
+#else
+  (void)backend;
+  (void)id;
+#endif
+  return std::string();
+}
+
 }  // namespace
 
 float MiniaudioRnnoiseCapturer::GainDbToLinear(double gain_db) {
   if (std::isnan(gain_db)) return 1.0f;
-  const double clamped = std::max(kMinGainDb, std::min(kMaxGainDb, gain_db));
+  const double clamped = (std::max)(kMinGainDb, (std::min)(kMaxGainDb, gain_db));
   return static_cast<float>(std::pow(10.0, clamped / 20.0));
 }
 
@@ -85,22 +120,20 @@ bool MiniaudioRnnoiseCapturer::Start(scoped_refptr<RTCAudioSource> source) {
     ma_uint32 capture_count = 0;
     if (ma_context_get_devices(&context_, nullptr, nullptr, &capture_infos,
                                &capture_count) == MA_SUCCESS) {
-      // 1st pass: exact name match.
+      // 1st pass: exact match against backend native device ID (Pulse/ALSA/WASAPI).
       for (ma_uint32 i = 0; i < capture_count; ++i) {
-        const std::string name = capture_infos[i].name;
-        if (name == device_id_) {
+        const std::string native_id =
+            NativeDeviceIdString(context_.backend, capture_infos[i].id);
+        if (!native_id.empty() && native_id == device_id_) {
           matched_id = capture_infos[i].id;
           has_matched_id = true;
           break;
         }
       }
-      // 2nd pass: substring match for backend label formatting differences.
+      // 2nd pass: exact match against human-readable device name.
       if (!has_matched_id) {
         for (ma_uint32 i = 0; i < capture_count; ++i) {
-          const std::string name = capture_infos[i].name;
-          if (!name.empty() &&
-              (name.find(device_id_) != std::string::npos ||
-               device_id_.find(name) != std::string::npos)) {
+          if (std::string(capture_infos[i].name) == device_id_) {
             matched_id = capture_infos[i].id;
             has_matched_id = true;
             break;
@@ -127,8 +160,7 @@ bool MiniaudioRnnoiseCapturer::Start(scoped_refptr<RTCAudioSource> source) {
   config.dataCallback = &MiniaudioRnnoiseCapturer::DataCallback;
   config.pUserData = this;
 
-  pending_.clear();
-  pending_.reserve(kFramesPer10ms * 8);
+  tail_len_ = 0;
   source_ = source;
   running_.store(true, std::memory_order_release);
 
@@ -167,7 +199,7 @@ void MiniaudioRnnoiseCapturer::Stop() {
     mv_rnnoise_destroy(rnnoise_);
     rnnoise_ = nullptr;
   }
-  pending_.clear();
+  tail_len_ = 0;
   source_ = nullptr;
 }
 
@@ -183,48 +215,63 @@ void MiniaudioRnnoiseCapturer::DataCallback(ma_device* device, void*,
                       static_cast<size_t>(frame_count));
 }
 
-void MiniaudioRnnoiseCapturer::OnAudioFrames(const int16_t* samples,
-                                             size_t count) {
-  pending_.insert(pending_.end(), samples, samples + count);
+void MiniaudioRnnoiseCapturer::ProcessAndEmitFrame(int16_t* pcm, float gain,
+                                                   bool apply_gain) {
+  // DSP 順序: RNNoise で定常ノイズを除去してから入力ゲイン＋ソフトリミッターを適用する
+  // （ゲイン先行による背景ノイズ増幅を防ぐため）。
+  if (rnnoise_) {
+    mv_rnnoise_process_i16(rnnoise_, pcm, kFramesPer10ms);
+  }
 
-  size_t offset = 0;
-  const float gain = gain_linear_.load(std::memory_order_relaxed);
-  const bool apply_gain = std::fabs(gain - 1.0f) > 1e-4f;
-
-  while (pending_.size() - offset >= kFramesPer10ms) {
-    if (!running_.load(std::memory_order_acquire)) break;
-
-    std::memcpy(frame_.data(), pending_.data() + offset,
-                kFramesPer10ms * sizeof(int16_t));
-    offset += kFramesPer10ms;
-
-    if (rnnoise_) {
-      mv_rnnoise_process_i16(rnnoise_, frame_.data(), kFramesPer10ms);
-    }
-
-    if (apply_gain) {
-      for (int16_t& sample : frame_) {
-        const float norm = static_cast<float>(sample) / 32768.0f;
-        const float limited = ApplySoftLimiter(norm * gain);
-        const float scaled = std::round(limited * 32767.0f);
-        sample = static_cast<int16_t>(
-            std::max(-32768.0f, std::min(32767.0f, scaled)));
-      }
-    }
-
-    if (source_) {
-      source_->CaptureFrame(frame_.data(), kBitsPerSample, kSampleRate,
-                            kChannels, kFramesPer10ms);
+  if (apply_gain) {
+    for (size_t i = 0; i < kFramesPer10ms; ++i) {
+      const float norm = static_cast<float>(pcm[i]) / 32768.0f;
+      const float limited = ApplySoftLimiter(norm * gain);
+      const float scaled = std::round(limited * 32767.0f);
+      pcm[i] = static_cast<int16_t>(
+          (std::max)(-32768.0f, (std::min)(32767.0f, scaled)));
     }
   }
 
-  if (offset > 0) {
-    const size_t remaining = pending_.size() - offset;
-    if (remaining > 0) {
-      std::memmove(pending_.data(), pending_.data() + offset,
-                   remaining * sizeof(int16_t));
+  if (source_) {
+    source_->CaptureFrame(pcm, kBitsPerSample, kSampleRate, kChannels,
+                          kFramesPer10ms);
+  }
+}
+
+void MiniaudioRnnoiseCapturer::OnAudioFrames(const int16_t* samples,
+                                             size_t count) {
+  const float gain = gain_linear_.load(std::memory_order_relaxed);
+  const bool apply_gain = std::fabs(gain - 1.0f) > 1e-4f;
+  size_t pos = 0;
+
+  // 1. 前回残った端数（< 480 サンプル）を埋めて 1 フレーム処理する。
+  if (tail_len_ > 0) {
+    const size_t need = kFramesPer10ms - tail_len_;
+    const size_t take = (std::min)(need, count);
+    std::memcpy(tail_.data() + tail_len_, samples, take * sizeof(int16_t));
+    tail_len_ += take;
+    pos += take;
+    if (tail_len_ == kFramesPer10ms) {
+      if (!running_.load(std::memory_order_acquire)) return;
+      ProcessAndEmitFrame(tail_.data(), gain, apply_gain);
+      tail_len_ = 0;
     }
-    pending_.resize(remaining);
+  }
+
+  // 2. 入力バッファから 480 サンプル単位で直接処理（ヒープ確保なし）。
+  while (count - pos >= kFramesPer10ms) {
+    if (!running_.load(std::memory_order_acquire)) return;
+    std::memcpy(frame_.data(), samples + pos, kFramesPer10ms * sizeof(int16_t));
+    pos += kFramesPer10ms;
+    ProcessAndEmitFrame(frame_.data(), gain, apply_gain);
+  }
+
+  // 3. 480 サンプル未満の端数を固定長バッファへ退避する。
+  const size_t rem = count - pos;
+  if (rem > 0) {
+    std::memcpy(tail_.data(), samples + pos, rem * sizeof(int16_t));
+    tail_len_ = rem;
   }
 }
 

@@ -91,37 +91,58 @@ endif()
 
 # Optional Rust nnnoiseless RNNoise + miniaudio microphone capture (independent of libpulse).
 get_filename_component(MV_PLUGIN_REAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
-set(MV_RNNOISE_ROOT "${MV_PLUGIN_REAL_DIR}/rnnoise_bridge")
+get_filename_component(MV_RNNOISE_ROOT "${MV_PLUGIN_REAL_DIR}/../common/rust/rnnoise_bridge" ABSOLUTE)
 if(EXISTS "${MV_RNNOISE_ROOT}/Cargo.toml")
   find_program(MV_CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
   if(MV_CARGO_EXECUTABLE)
     set(MV_MINIAUDIO_VERSION "0.11.26")
+    set(MV_MINIAUDIO_SHA256 "6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e")
     set(MV_MINIAUDIO_DIR "${CMAKE_CURRENT_BINARY_DIR}/miniaudio")
     set(MV_MINIAUDIO_HEADER "${MV_MINIAUDIO_DIR}/miniaudio.h")
-    if(NOT EXISTS "${MV_MINIAUDIO_HEADER}")
+    set(MV_MINIAUDIO_READY FALSE)
+    if(EXISTS "${MV_MINIAUDIO_HEADER}")
+      file(SHA256 "${MV_MINIAUDIO_HEADER}" MV_EXISTING_SHA256)
+      if(MV_EXISTING_SHA256 STREQUAL "${MV_MINIAUDIO_SHA256}")
+        set(MV_MINIAUDIO_READY TRUE)
+      else()
+        file(REMOVE "${MV_MINIAUDIO_HEADER}")
+      endif()
+    endif()
+    if(NOT MV_MINIAUDIO_READY)
       file(MAKE_DIRECTORY "${MV_MINIAUDIO_DIR}")
       file(DOWNLOAD
         "https://raw.githubusercontent.com/mackron/miniaudio/${MV_MINIAUDIO_VERSION}/miniaudio.h"
         "${MV_MINIAUDIO_HEADER}"
-        EXPECTED_HASH SHA256=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
+        EXPECTED_HASH SHA256=${MV_MINIAUDIO_SHA256}
         TLS_VERIFY ON
+        STATUS MV_MA_STATUS
       )
+      list(GET MV_MA_STATUS 0 MV_MA_CODE)
+      if(MV_MA_CODE EQUAL 0)
+        set(MV_MINIAUDIO_READY TRUE)
+      else()
+        file(REMOVE "${MV_MINIAUDIO_HEADER}")
+        list(GET MV_MA_STATUS 1 MV_MA_ERR)
+        message(WARNING "flutter_webrtc: failed to download miniaudio.h (${MV_MA_ERR}) -- mv_rnnoise disabled.")
+      endif()
     endif()
-    set(MV_RNNOISE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/mv_rnnoise_target")
-    set(MV_RNNOISE_LIB "${MV_RNNOISE_TARGET_DIR}/release/libmv_rnnoise.a")
-    add_custom_command(
-      OUTPUT "${MV_RNNOISE_LIB}"
-      COMMAND "${MV_CARGO_EXECUTABLE}" build --release --locked --manifest-path "${MV_RNNOISE_ROOT}/Cargo.toml" --target-dir "${MV_RNNOISE_TARGET_DIR}"
-      DEPENDS "${MV_RNNOISE_ROOT}/Cargo.toml" "${MV_RNNOISE_ROOT}/Cargo.lock" "${MV_RNNOISE_ROOT}/src/lib.rs"
-      COMMENT "Building mv_rnnoise (nnnoiseless) static library"
-      VERBATIM
-    )
-    add_custom_target(mv_rnnoise_build DEPENDS "${MV_RNNOISE_LIB}")
-    add_dependencies(${PLUGIN_NAME} mv_rnnoise_build)
-    target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_MV_RNNOISE)
-    target_include_directories(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_ROOT}/include" "${MV_MINIAUDIO_DIR}")
-    target_link_libraries(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_LIB}" dl pthread m)
-    message(STATUS "flutter_webrtc: mv_rnnoise + miniaudio enabled (${MV_RNNOISE_ROOT})")
+    if(MV_MINIAUDIO_READY)
+      set(MV_RNNOISE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/mv_rnnoise_target")
+      set(MV_RNNOISE_LIB "${MV_RNNOISE_TARGET_DIR}/release/libmv_rnnoise.a")
+      add_custom_command(
+        OUTPUT "${MV_RNNOISE_LIB}"
+        COMMAND "${MV_CARGO_EXECUTABLE}" build --release --locked --manifest-path "${MV_RNNOISE_ROOT}/Cargo.toml" --target-dir "${MV_RNNOISE_TARGET_DIR}"
+        DEPENDS "${MV_RNNOISE_ROOT}/Cargo.toml" "${MV_RNNOISE_ROOT}/Cargo.lock" "${MV_RNNOISE_ROOT}/src/lib.rs"
+        COMMENT "Building mv_rnnoise (nnnoiseless) static library"
+        VERBATIM
+      )
+      add_custom_target(mv_rnnoise_build DEPENDS "${MV_RNNOISE_LIB}")
+      add_dependencies(${PLUGIN_NAME} mv_rnnoise_build)
+      target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_MV_RNNOISE)
+      target_include_directories(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_ROOT}/include" "${MV_MINIAUDIO_DIR}")
+      target_link_libraries(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_LIB}" dl pthread m)
+      message(STATUS "flutter_webrtc: mv_rnnoise + miniaudio enabled (${MV_RNNOISE_ROOT})")
+    endif()
   else()
     message(WARNING "flutter_webrtc: cargo not found -- mv_rnnoise disabled.")
   endif()

@@ -38,4 +38,4 @@ third_party/libwebrtc/
 android/.gradle
 
 # Rust RNNoise bridge build output
-linux/rnnoise_bridge/target/
+common/rust/rnnoise_bridge/target/
