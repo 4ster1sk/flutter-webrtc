@@ -67,6 +67,17 @@ class NativeAudioManagement {
     return Future.value();
   }
 
+  static Future<void> setMicInputGain(double gainDb) async {
+    if (kIsWeb) return;
+    try {
+      await WebRTC.invokeMethod('setMicInputGain', <String, dynamic>{
+        'gainDb': gainDb,
+      });
+    } on Object {
+      // Unsupported platform.
+    }
+  }
+
   static Future<void> setMicrophoneMute(
       bool mute, MediaStreamTrack track) async {
     if (track.kind != 'audio') {

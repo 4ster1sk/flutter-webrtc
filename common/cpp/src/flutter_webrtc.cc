@@ -576,6 +576,19 @@ void FlutterWebRTC::HandleMethodCall(
     audioTrack->SetVolume(volume.value());
 
     result->Success();
+  } else if (method_call.method_name().compare("setMicInputGain") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "setMicInputGain() Null arguments");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    const std::optional<double> gain_db = maybeFindDouble(params, "gainDb");
+    if (!gain_db.has_value()) {
+      result->Error("Bad Arguments", "setMicInputGain() No gainDb provided");
+      return;
+    }
+    SetMicInputGain(gain_db.value(), std::move(result));
   } else if (method_call.method_name().compare("getLocalDescription") == 0) {
     if (!method_call.arguments()) {
       result->Error("Bad Arguments", "Null constraints arguments received");

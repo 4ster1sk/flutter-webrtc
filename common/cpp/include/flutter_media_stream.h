@@ -1,14 +1,20 @@
 #ifndef FLUTTER_WEBRTC_RTC_GET_USERMEDIA_HXX
 #define FLUTTER_WEBRTC_RTC_GET_USERMEDIA_HXX
 
+#include <map>
+#include <memory>
+#include <string>
+
 #include "flutter_common.h"
 #include "flutter_webrtc_base.h"
+#include "rnnoise_mic_capturer.h"
 
 namespace flutter_webrtc_plugin {
 
 class FlutterMediaStream {
  public:
   FlutterMediaStream(FlutterWebRTCBase* base);
+  ~FlutterMediaStream();
 
   void GetUserMedia(const EncodableMap& constraints,
                     std::unique_ptr<MethodResultProxy> result);
@@ -28,6 +34,9 @@ class FlutterMediaStream {
 
   void SelectAudioInput(const std::string& device_id,
                         std::unique_ptr<MethodResultProxy> result);
+
+  void SetMicInputGain(double gain_db,
+                       std::unique_ptr<MethodResultProxy> result);
 
   void MediaStreamGetTracks(const std::string& stream_id,
                             std::unique_ptr<MethodResultProxy> result);
@@ -49,7 +58,11 @@ class FlutterMediaStream {
   void OnDeviceChange();
 
  private:
+  void StopRnnoiseCapturer(const std::string& track_id);
+
   FlutterWebRTCBase* base_;
+  std::map<std::string, std::unique_ptr<RnnoiseMicCapturer>>
+      rnnoise_capturers_;
 };
 
 }  // namespace flutter_webrtc_plugin

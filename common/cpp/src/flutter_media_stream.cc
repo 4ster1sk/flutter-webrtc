@@ -1,5 +1,7 @@
 #include "flutter_media_stream.h"
 
+#include <cmath>
+
 #include "flutter_utf8_sanitize.h"
 
 #define DEFAULT_WIDTH 1280
@@ -31,6 +33,21 @@ std::string SanitizeDeviceIdFromVideoBuffers(const char* name, const char* guid)
 }  // namespace
 
 FlutterMediaStream::FlutterMediaStream(FlutterWebRTCBase* base) : base_(base) {
+}
+
+FlutterMediaStream::~FlutterMediaStream() {
+  for (auto& kv : rnnoise_capturers_) {
+    if (kv.second) kv.second->Stop();
+  }
+  rnnoise_capturers_.clear();
+}
+
+void FlutterMediaStream::StopRnnoiseCapturer(const std::string& track_id) {
+  auto it = rnnoise_capturers_.find(track_id);
+  if (it != rnnoise_capturers_.end()) {
+    if (it->second) it->second->Stop();
+    rnnoise_capturers_.erase(it);
+  }
 }
 
 void FlutterMediaStream::GetUserMedia(
@@ -169,6 +186,8 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
                                       scoped_refptr<RTCMediaStream> stream,
                                       EncodableMap& params) {
   bool enable_audio = false;
+  bool use_rnnoise = false;
+  double input_gain_db = 0.0;
   scoped_refptr<RTCMediaConstraints> audioConstraints;
   RTCAudioOptions audio_options;
   std::string sourceId;
@@ -204,6 +223,15 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
           localMap, {"autoGainControl", "googAutoGainControl"}, true);
       audio_options.highpass_filter = getAudioProcessingFlag(
           localMap, {"highpassFilter", "googHighpassFilter"}, false);
+      use_rnnoise = getAudioProcessingFlag(localMap, {"rnnoise"}, false);
+      auto git = localMap.find(EncodableValue("inputGainDb"));
+      if (git != localMap.end()) {
+        if (TypeIs<double>(git->second)) {
+          input_gain_db = GetValue<double>(git->second);
+        } else if (TypeIs<int32_t>(git->second)) {
+          input_gain_db = static_cast<double>(GetValue<int32_t>(git->second));
+        }
+      }
     }
   }
 
@@ -211,6 +239,58 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
   // deviceId
 
   if (enable_audio) {
+    if (use_rnnoise || std::fabs(input_gain_db) > 0.05) {
+      auto rnnoise_capturer =
+          CreateRnnoiseMicCapturer(sourceId, use_rnnoise, input_gain_db);
+      if (rnnoise_capturer) {
+        RTCAudioOptions custom_opts;
+        custom_opts.echo_cancellation = false;
+        custom_opts.noise_suppression = false;
+        custom_opts.auto_gain_control = audio_options.auto_gain_control;
+        custom_opts.highpass_filter = false;
+        const std::string source_label =
+            "rnnoise_mic_input_" + base_->GenerateUUID();
+        scoped_refptr<RTCAudioSource> source =
+            base_->factory_->CreateAudioSource(
+                source_label.c_str(), RTCAudioSource::SourceType::kCustom,
+                custom_opts);
+        std::string uuid = base_->GenerateUUID();
+        scoped_refptr<RTCAudioTrack> track =
+            base_->factory_->CreateAudioTrack(source, uuid.c_str());
+
+        if (rnnoise_capturer->Start(source)) {
+          std::string track_id = track->id().std_string();
+          EncodableMap track_info;
+          track_info[EncodableValue("id")] = EncodableValue(track_id);
+          track_info[EncodableValue("label")] = EncodableValue(track_id);
+          track_info[EncodableValue("kind")] =
+              EncodableValue(track->kind().std_string());
+          track_info[EncodableValue("enabled")] =
+              EncodableValue(track->enabled());
+
+          EncodableMap settings;
+          settings[EncodableValue("deviceId")] =
+              EncodableValue(SanitizeUtf8ForFlutter(sourceId));
+          settings[EncodableValue("kind")] = EncodableValue("audioinput");
+          settings[EncodableValue("autoGainControl")] =
+              EncodableValue(custom_opts.auto_gain_control);
+          settings[EncodableValue("echoCancellation")] = EncodableValue(false);
+          settings[EncodableValue("noiseSuppression")] = EncodableValue(false);
+          settings[EncodableValue("channelCount")] = EncodableValue(1);
+          settings[EncodableValue("latency")] = EncodableValue(0);
+          track_info[EncodableValue("settings")] = EncodableValue(settings);
+
+          EncodableList audioTracks;
+          audioTracks.push_back(EncodableValue(track_info));
+          params[EncodableValue("audioTracks")] = EncodableValue(audioTracks);
+          stream->AddTrack(track);
+          base_->local_tracks_[track_id] = track;
+          rnnoise_capturers_[track_id] = std::move(rnnoise_capturer);
+          return;
+        }
+      }
+    }
+
     char strRecordingName[256];
     char strRecordingGuid[256];
     int playout_devices = base_->audio_device_->PlayoutDevices();
@@ -527,6 +607,16 @@ void FlutterMediaStream::SelectAudioInput(
   result->Success();
 }
 
+void FlutterMediaStream::SetMicInputGain(
+    double gain_db, std::unique_ptr<MethodResultProxy> result) {
+  for (auto& kv : rnnoise_capturers_) {
+    if (kv.second) {
+      kv.second->SetGainDb(gain_db);
+    }
+  }
+  result->Success();
+}
+
 void FlutterMediaStream::MediaStreamGetTracks(
     const std::string& stream_id,
     std::unique_ptr<MethodResultProxy> result) {
@@ -587,8 +677,10 @@ void FlutterMediaStream::MediaStreamDispose(
   vector<scoped_refptr<RTCAudioTrack>> audio_tracks = stream->audio_tracks();
 
   for (auto track : audio_tracks.std_vector()) {
+    std::string tid = track->id().std_string();
+    StopRnnoiseCapturer(tid);
     stream->RemoveTrack(track);
-    base_->local_tracks_.erase(track->id().std_string());
+    base_->local_tracks_.erase(tid);
   }
 
   vector<scoped_refptr<RTCVideoTrack>> video_tracks = stream->video_tracks();
@@ -662,6 +754,7 @@ void FlutterMediaStream::MediaStreamTrackDispose(
       }
     }
   }
+  StopRnnoiseCapturer(track_id);
   base_->RemoveMediaTrackForId(track_id);
   result->Success();
 }
