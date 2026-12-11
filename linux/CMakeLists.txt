@@ -28,9 +28,9 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_common.cc"
+  "../common/cpp/src/miniaudio_rnnoise_capturer.cc"
   "loopback_capturer_factory.cc"
   "pulse_loopback_capturer.cc"
-  "pulse_rnnoise_capturer.cc"
   "flutter_webrtc_plugin.cc"
   "flutter/core_implementations.cc"
   "flutter/standard_codec.cc"
@@ -85,34 +85,46 @@ if(TARGET PkgConfig::PULSE)
   message(STATUS "flutter_webrtc: libpulse found -- enabling Linux system-audio loopback capture.")
   target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_LIBPULSE)
   target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PULSE)
-
-  # Optional Rust nnnoiseless RNNoise bridge for Linux microphone capture.
-  get_filename_component(MV_PLUGIN_REAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
-  set(MV_RNNOISE_ROOT "${MV_PLUGIN_REAL_DIR}/rnnoise_bridge")
-  if(EXISTS "${MV_RNNOISE_ROOT}/Cargo.toml")
-    find_program(MV_CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
-    if(MV_CARGO_EXECUTABLE)
-      set(MV_RNNOISE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/mv_rnnoise_target")
-      set(MV_RNNOISE_LIB "${MV_RNNOISE_TARGET_DIR}/release/libmv_rnnoise.a")
-      add_custom_command(
-        OUTPUT "${MV_RNNOISE_LIB}"
-        COMMAND "${MV_CARGO_EXECUTABLE}" build --release --locked --manifest-path "${MV_RNNOISE_ROOT}/Cargo.toml" --target-dir "${MV_RNNOISE_TARGET_DIR}"
-        DEPENDS "${MV_RNNOISE_ROOT}/Cargo.toml" "${MV_RNNOISE_ROOT}/Cargo.lock" "${MV_RNNOISE_ROOT}/src/lib.rs"
-        COMMENT "Building mv_rnnoise (nnnoiseless) static library"
-        VERBATIM
-      )
-      add_custom_target(mv_rnnoise_build DEPENDS "${MV_RNNOISE_LIB}")
-      add_dependencies(${PLUGIN_NAME} mv_rnnoise_build)
-      target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_MV_RNNOISE)
-      target_include_directories(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_ROOT}/include")
-      target_link_libraries(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_LIB}" dl pthread m)
-      message(STATUS "flutter_webrtc: mv_rnnoise enabled (${MV_RNNOISE_ROOT})")
-    else()
-      message(WARNING "flutter_webrtc: cargo not found -- mv_rnnoise disabled.")
-    endif()
-  endif()
 else()
   message(WARNING "flutter_webrtc: libpulse NOT found -- Linux system-audio loopback capture disabled (getDisplayMedia({audio:true}) yields no audio track). Install the libpulse dev package to enable it.")
+endif()
+
+# Optional Rust nnnoiseless RNNoise + miniaudio microphone capture (independent of libpulse).
+get_filename_component(MV_PLUGIN_REAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
+set(MV_RNNOISE_ROOT "${MV_PLUGIN_REAL_DIR}/rnnoise_bridge")
+if(EXISTS "${MV_RNNOISE_ROOT}/Cargo.toml")
+  find_program(MV_CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+  if(MV_CARGO_EXECUTABLE)
+    set(MV_MINIAUDIO_VERSION "0.11.26")
+    set(MV_MINIAUDIO_DIR "${CMAKE_CURRENT_BINARY_DIR}/miniaudio")
+    set(MV_MINIAUDIO_HEADER "${MV_MINIAUDIO_DIR}/miniaudio.h")
+    if(NOT EXISTS "${MV_MINIAUDIO_HEADER}")
+      file(MAKE_DIRECTORY "${MV_MINIAUDIO_DIR}")
+      file(DOWNLOAD
+        "https://raw.githubusercontent.com/mackron/miniaudio/${MV_MINIAUDIO_VERSION}/miniaudio.h"
+        "${MV_MINIAUDIO_HEADER}"
+        EXPECTED_HASH SHA256=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
+        TLS_VERIFY ON
+      )
+    endif()
+    set(MV_RNNOISE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/mv_rnnoise_target")
+    set(MV_RNNOISE_LIB "${MV_RNNOISE_TARGET_DIR}/release/libmv_rnnoise.a")
+    add_custom_command(
+      OUTPUT "${MV_RNNOISE_LIB}"
+      COMMAND "${MV_CARGO_EXECUTABLE}" build --release --locked --manifest-path "${MV_RNNOISE_ROOT}/Cargo.toml" --target-dir "${MV_RNNOISE_TARGET_DIR}"
+      DEPENDS "${MV_RNNOISE_ROOT}/Cargo.toml" "${MV_RNNOISE_ROOT}/Cargo.lock" "${MV_RNNOISE_ROOT}/src/lib.rs"
+      COMMENT "Building mv_rnnoise (nnnoiseless) static library"
+      VERBATIM
+    )
+    add_custom_target(mv_rnnoise_build DEPENDS "${MV_RNNOISE_LIB}")
+    add_dependencies(${PLUGIN_NAME} mv_rnnoise_build)
+    target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_MV_RNNOISE)
+    target_include_directories(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_ROOT}/include" "${MV_MINIAUDIO_DIR}")
+    target_link_libraries(${PLUGIN_NAME} PRIVATE "${MV_RNNOISE_LIB}" dl pthread m)
+    message(STATUS "flutter_webrtc: mv_rnnoise + miniaudio enabled (${MV_RNNOISE_ROOT})")
+  else()
+    message(WARNING "flutter_webrtc: cargo not found -- mv_rnnoise disabled.")
+  endif()
 endif()
 
 

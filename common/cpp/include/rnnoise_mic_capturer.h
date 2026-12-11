@@ -22,7 +22,7 @@ class RnnoiseMicCapturer {
   virtual void SetGainDb(double gain_db) = 0;
 };
 
-#if defined(__linux__) && defined(HAVE_LIBPULSE) && defined(HAVE_MV_RNNOISE)
+#if defined(HAVE_MV_RNNOISE)
 std::unique_ptr<RnnoiseMicCapturer> CreateRnnoiseMicCapturer(
     const std::string& device_id, bool enable_rnnoise, double gain_db);
 #else
