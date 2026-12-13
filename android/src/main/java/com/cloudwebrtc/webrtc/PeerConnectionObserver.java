@@ -5,6 +5,7 @@ import android.util.Log;
 import androidx.annotation.Nullable;
 
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager;
+import com.cloudwebrtc.webrtc.audio.RemoteAudioRnnoiseEngine;
 import com.cloudwebrtc.webrtc.utils.AnyThreadSink;
 import com.cloudwebrtc.webrtc.utils.ConstraintsArray;
 import com.cloudwebrtc.webrtc.utils.ConstraintsMap;
@@ -600,6 +601,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     if (registered != null) {
       remoteTracks.remove(trackId, registered);
     }
+    RemoteAudioRnnoiseEngine.getInstance().removeTrack(trackId);
     ConstraintsMap trackInfo = new ConstraintsMap();
     trackInfo.putString("id", trackId);
     trackInfo.putString("label", track.kind());

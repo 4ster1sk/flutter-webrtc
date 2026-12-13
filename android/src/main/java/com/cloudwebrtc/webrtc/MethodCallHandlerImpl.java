@@ -27,6 +27,7 @@ import com.cloudwebrtc.webrtc.audio.AudioDeviceKind;
 import com.cloudwebrtc.webrtc.audio.AudioProcessingController;
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager;
 import com.cloudwebrtc.webrtc.audio.AudioUtils;
+import com.cloudwebrtc.webrtc.audio.RemoteAudioRnnoiseEngine;
 import com.cloudwebrtc.webrtc.audio.LocalAudioTrack;
 import com.cloudwebrtc.webrtc.audio.PlaybackSamplesReadyCallbackAdapter;
 import com.cloudwebrtc.webrtc.audio.RecordSamplesReadyCallbackAdapter;
@@ -192,6 +193,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   }
 
   void dispose() {
+    RemoteAudioRnnoiseEngine.getInstance().shutdown();
     for (int i = 0; i < renders.size(); i++) {
       FlutterRTCVideoRenderer renderer = renders.valueAt(i);
       if (renderer != null) {
@@ -875,6 +877,21 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         String peerConnectionId = call.argument("peerConnectionId");
         mediaStreamTrackSetVolume(trackId, volume, peerConnectionId);
         result.success(null);
+        break;
+      }
+      case "setRemoteAudioNoiseSuppression": {
+        String trackId = call.argument("trackId");
+        Boolean enabled = call.argument("enabled");
+        Number volumeNum = call.argument("volume");
+        String peerConnectionId = call.argument("peerConnectionId");
+        if (trackId == null || trackId.isEmpty() || enabled == null) {
+          result.error("Bad Arguments", "trackId and enabled are required", null);
+          break;
+        }
+        double volume = volumeNum != null ? volumeNum.doubleValue() : -1.0;
+        boolean ok = mediaStreamTrackSetRemoteNoiseSuppression(
+            trackId, enabled, volume, peerConnectionId);
+        result.success(ok);
         break;
       }
       case "selectAudioOutput": {
@@ -1903,12 +1920,17 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       Log.d(TAG, "mediaStreamTrackSetEnabled() track is null");
       return;
     } else if (track.enabled() == enabled) {
+      RemoteAudioRnnoiseEngine.getInstance().setTrackMuted(id, !enabled);
       return;
     }
     track.setEnabled(enabled);
+    RemoteAudioRnnoiseEngine.getInstance().setTrackMuted(id, !enabled);
   }
 
   public void mediaStreamTrackSetVolume(final String id, final double volume, String peerConnectionId) {
+    if (RemoteAudioRnnoiseEngine.getInstance().updateTrackVolume(id, volume)) {
+      return;
+    }
     MediaStreamTrack track = getTrackForId(id, null);
     if (track instanceof AudioTrack) {
       Log.d(TAG, "setVolume(): " + id + "," + volume);
@@ -1920,6 +1942,21 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     } else {
       Log.w(TAG, "setVolume(): track not found: " + id);
     }
+  }
+
+  public boolean mediaStreamTrackSetRemoteNoiseSuppression(
+      final String id,
+      final boolean enabled,
+      final double volume,
+      final String peerConnectionId) {
+    MediaStreamTrack track = getTrackForId(id, peerConnectionId);
+    AudioTrack audioTrack = (track instanceof AudioTrack) ? (AudioTrack) track : null;
+    if (enabled && audioTrack == null) {
+      Log.w(TAG, "setRemoteAudioNoiseSuppression(): audio track not found: " + id);
+      return false;
+    }
+    return RemoteAudioRnnoiseEngine.getInstance()
+        .setTrackNoiseSuppression(id, audioTrack, enabled, volume);
   }
 
   public void mediaStreamAddTrack(final String streamId, final String trackId, Result result) {

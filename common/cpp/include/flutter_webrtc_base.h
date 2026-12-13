@@ -33,6 +33,7 @@ using namespace libwebrtc;
 class FlutterVideoRenderer;
 class FlutterRTCDataChannelObserver;
 class FlutterPeerConnectionObserver;
+class RemoteAudioRnnoiseEngine;
 
 class FlutterWebRTCBase {
  public:
@@ -134,6 +135,10 @@ class FlutterWebRTCBase {
   libwebrtc::scoped_refptr<libwebrtc::KeyProvider> GetKeyProviderForId(
       const std::string& keyProviderId);
 
+  RemoteAudioRnnoiseEngine* remote_audio_rnnoise() {
+    return remote_audio_rnnoise_.get();
+  }
+
  private:
   void ParseConstraints(const EncodableMap& src,
                         scoped_refptr<RTCMediaConstraints> mediaConstraints,
@@ -174,6 +179,7 @@ class FlutterWebRTCBase {
       data_channel_observers_;
   std::map<std::string, std::shared_ptr<FlutterPeerConnectionObserver>>
       peerconnection_observers_;
+  std::unique_ptr<RemoteAudioRnnoiseEngine> remote_audio_rnnoise_;
   mutable std::mutex mutex_;
 
   void lock() { mutex_.lock(); }

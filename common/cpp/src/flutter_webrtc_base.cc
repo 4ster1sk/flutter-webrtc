@@ -2,6 +2,7 @@
 
 #include "flutter_data_channel.h"
 #include "flutter_peerconnection.h"
+#include "remote_audio_rnnoise_engine.h"
 
 #include <algorithm>
 #include <vector>
@@ -37,11 +38,17 @@ static std::string EnabledFieldTrial(const std::string& key) {
 FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
                                      TextureRegistrar* textures,
                                      TaskRunner *task_runner)
-    : messenger_(messenger), task_runner_(task_runner), textures_(textures) {
+    : remote_audio_rnnoise_(std::make_unique<RemoteAudioRnnoiseEngine>()),
+      messenger_(messenger),
+      task_runner_(task_runner),
+      textures_(textures) {
   event_channel_ = EventChannelProxy::Create(messenger_, task_runner_, kEventChannelName);
 }
 
 FlutterWebRTCBase::~FlutterWebRTCBase() {
+  if (remote_audio_rnnoise_) {
+    remote_audio_rnnoise_->Shutdown();
+  }
   if (webrtc_initialized_) {
     LibWebRTC::Terminate();
   }
@@ -138,6 +145,9 @@ void FlutterWebRTCBase::RemoveMediaTrackForId(const std::string& id) {
   if (it != local_tracks_.end())
     local_tracks_.erase(it);
   RemoveVideoSourceForId(id);
+  if (remote_audio_rnnoise_) {
+    remote_audio_rnnoise_->RemoveTrack(id);
+  }
 }
 
 bool FlutterWebRTCBase::AddVideoProcessor(const std::string& track_id,
@@ -454,6 +464,9 @@ void FlutterWebRTCBase::RemoveTracksForId(const std::string& id) {
   if (it != local_tracks_.end())
     local_tracks_.erase(it);
   RemoveVideoSourceForId(id);
+  if (remote_audio_rnnoise_) {
+    remote_audio_rnnoise_->RemoveTrack(id);
+  }
 }
 
 libwebrtc::scoped_refptr<libwebrtc::RTCRtpSender>

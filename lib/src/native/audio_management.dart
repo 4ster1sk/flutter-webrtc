@@ -78,6 +78,32 @@ class NativeAudioManagement {
     }
   }
 
+  /// Enable or disable per-track RNNoise noise suppression on a remote audio
+  /// track (Linux / Windows / Android). Returns true if applied.
+  static Future<bool> setRemoteAudioNoiseSuppression(
+    bool enabled,
+    MediaStreamTrack track, {
+    double volume = 1.0,
+  }) async {
+    if (kIsWeb || track.kind != 'audio') return false;
+    try {
+      final result = await WebRTC.invokeMethod(
+        'setRemoteAudioNoiseSuppression',
+        <String, dynamic>{
+          'trackId': track.id,
+          'enabled': enabled,
+          'volume': volume,
+          'peerConnectionId':
+              track is MediaStreamTrackNative ? track.peerConnectionId : null,
+        },
+      );
+      return result == true;
+    } on Object {
+      // Unsupported platform or disposed track.
+      return false;
+    }
+  }
+
   static Future<void> setMicrophoneMute(
       bool mute, MediaStreamTrack track) async {
     if (track.kind != 'audio') {

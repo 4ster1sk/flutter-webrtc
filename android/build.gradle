@@ -56,6 +56,101 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs += "${buildDir}/generated/mvRnnoiseJniLibs"
+        }
+    }
+}
+
+def mvRnnoiseRoot = new File(projectDir.parentFile, "common/rust/rnnoise_bridge")
+def mvRnnoiseJniLibsDir = file("${buildDir}/generated/mvRnnoiseJniLibs")
+def mvRnnoiseTargetDir = file("${buildDir}/mv_rnnoise_android_target")
+
+tasks.register("buildMvRnnoiseAndroid") {
+    onlyIf { mvRnnoiseRoot.exists() && new File(mvRnnoiseRoot, "Cargo.toml").exists() }
+    inputs.files(
+        new File(mvRnnoiseRoot, "Cargo.toml"),
+        new File(mvRnnoiseRoot, "Cargo.lock"),
+        new File(mvRnnoiseRoot, "src/lib.rs")
+    )
+    outputs.dir(mvRnnoiseJniLibsDir)
+
+    doLast {
+        def home = System.getProperty("user.home")
+        def isWin = System.getProperty("os.name").toLowerCase().contains("win")
+        def cargoBin = [
+            new File(home, ".cargo/bin/cargo" + (isWin ? ".exe" : "")),
+            new File("/usr/local/bin/cargo"),
+            new File("/usr/bin/cargo")
+        ].find { it.exists() && it.canExecute() }
+        def cargoCmd = cargoBin != null ? cargoBin.absolutePath : "cargo"
+
+        def ndkDir = android.ndkDirectory
+        if (ndkDir == null || !ndkDir.exists()) {
+            logger.warn("flutter_webrtc: Android NDK not found; skipping mv_rnnoise Android build.")
+            return
+        }
+
+        def prebuiltDir = new File(ndkDir, "toolchains/llvm/prebuilt")
+        def hostToolchainDir = prebuiltDir.listFiles()?.find { it.isDirectory() }
+        if (hostToolchainDir == null) {
+            logger.warn("flutter_webrtc: Android NDK LLVM prebuilt dir not found; skipping mv_rnnoise.")
+            return
+        }
+        def binDir = new File(hostToolchainDir, "bin")
+
+        def installedTargets = new ByteArrayOutputStream()
+        def rustupBin = new File(home, ".cargo/bin/rustup" + (isWin ? ".exe" : ""))
+        def rustupCmd = rustupBin.exists() ? rustupBin.absolutePath : "rustup"
+        def rustupResult = exec {
+            ignoreExitValue = true
+            commandLine rustupCmd, "target", "list", "--installed"
+            standardOutput = installedTargets
+        }
+        def installedSet = rustupResult.exitValue == 0
+            ? installedTargets.toString("UTF-8").readLines().collect { it.trim() }.toSet()
+            : [] as Set
+
+        def abiSpecs = [
+            [abi: "arm64-v8a",   triple: "aarch64-linux-android",    envKey: "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",    clang: "aarch64-linux-android21-clang"],
+            [abi: "armeabi-v7a", triple: "armv7-linux-androideabi",  envKey: "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER",  clang: "armv7a-linux-androideabi21-clang"],
+            [abi: "x86_64",      triple: "x86_64-linux-android",     envKey: "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER",     clang: "x86_64-linux-android21-clang"],
+        ]
+
+        abiSpecs.each { spec ->
+            if (!installedSet.isEmpty() && !installedSet.contains(spec.triple)) {
+                logger.lifecycle("flutter_webrtc: Rust target ${spec.triple} not installed; skipping ${spec.abi}.")
+                return
+            }
+            def linkerFile = new File(binDir, spec.clang + (isWin ? ".cmd" : ""))
+            if (!linkerFile.exists()) {
+                logger.warn("flutter_webrtc: NDK linker ${linkerFile} not found; skipping ${spec.abi}.")
+                return
+            }
+            exec {
+                commandLine cargoCmd, "build", "--release", "--locked",
+                    "--manifest-path", new File(mvRnnoiseRoot, "Cargo.toml").absolutePath,
+                    "--target-dir", mvRnnoiseTargetDir.absolutePath,
+                    "--target", spec.triple
+                environment spec.envKey, linkerFile.absolutePath
+            }
+            def builtSo = new File(mvRnnoiseTargetDir, "${spec.triple}/release/libmv_rnnoise.so")
+            if (builtSo.exists()) {
+                def outAbiDir = new File(mvRnnoiseJniLibsDir, spec.abi)
+                outAbiDir.mkdirs()
+                copy {
+                    from builtSo
+                    into outAbiDir
+                }
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn("buildMvRnnoiseAndroid")
 }
 
 // Configure the Kotlin JVM target. The compilerOptions DSL requires KGP 1.9+ or

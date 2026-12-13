@@ -174,6 +174,19 @@ class Helper {
   static Future<void> setMicInputGain(double gainDb) =>
       NativeAudioManagement.setMicInputGain(gainDb);
 
+  /// Enable or disable per-track RNNoise noise suppression on a remote audio
+  /// track (Linux / Windows / Android). Returns true if applied.
+  static Future<bool> setRemoteAudioNoiseSuppression(
+    bool enabled,
+    MediaStreamTrack track, {
+    double volume = 1.0,
+  }) =>
+      NativeAudioManagement.setRemoteAudioNoiseSuppression(
+        enabled,
+        track,
+        volume: volume,
+      );
+
   /// Set the microphone mute/unmute for Flutter native
   static Future<void> setMicrophoneMute(bool mute, MediaStreamTrack track) =>
       NativeAudioManagement.setMicrophoneMute(mute, track);

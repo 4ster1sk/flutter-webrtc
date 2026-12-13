@@ -1,4 +1,5 @@
 #include "flutter_peerconnection.h"
+#include "remote_audio_rnnoise_engine.h"
 
 #include "base/scoped_ref_ptr.h"
 #include "flutter_data_channel.h"
@@ -1417,7 +1418,11 @@ void FlutterPeerConnectionObserver::OnRemoveTrack(
     scoped_refptr<RTCRtpReceiver> receiver) {
   auto track = receiver->track();
   if (track.get()) {
-    remote_tracks_.erase(track->id().std_string());
+    const std::string track_id = track->id().std_string();
+    remote_tracks_.erase(track_id);
+    if (base_ && base_->remote_audio_rnnoise()) {
+      base_->remote_audio_rnnoise()->RemoveTrack(track_id);
+    }
   }
 
   EncodableMap params;

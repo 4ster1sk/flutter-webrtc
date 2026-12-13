@@ -63,6 +63,73 @@ pub unsafe extern "C" fn mv_rnnoise_process_i16(
     state.process_i16(buf)
 }
 
+#[cfg(target_os = "android")]
+mod android_jni {
+    use super::*;
+    use jni_sys::{jclass, jfloat, jint, jlong, jshortArray, JNIEnv};
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_cloudwebrtc_webrtc_audio_RemoteAudioRnnoiseEngine_nativeCreate(
+        _env: *mut JNIEnv,
+        _class: jclass,
+    ) -> jlong {
+        mv_rnnoise_create() as jlong
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_cloudwebrtc_webrtc_audio_RemoteAudioRnnoiseEngine_nativeDestroy(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        handle: jlong,
+    ) {
+        if handle != 0 {
+            unsafe { mv_rnnoise_destroy(handle as *mut MvRnnoiseState) };
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_cloudwebrtc_webrtc_audio_RemoteAudioRnnoiseEngine_nativeProcessI16(
+        env: *mut JNIEnv,
+        _class: jclass,
+        handle: jlong,
+        pcm: jshortArray,
+        offset: jint,
+        len: jint,
+    ) -> jfloat {
+        if env.is_null()
+            || handle == 0
+            || pcm.is_null()
+            || offset < 0
+            || len as usize != FRAME_SIZE
+        {
+            return -1.0;
+        }
+        let vtable = unsafe { *env };
+        if vtable.is_null() {
+            return -1.0;
+        }
+        let Some(get_len) = (unsafe { (*vtable).GetArrayLength }) else {
+            return -1.0;
+        };
+        let Some(get_region) = (unsafe { (*vtable).GetShortArrayRegion }) else {
+            return -1.0;
+        };
+        let Some(set_region) = (unsafe { (*vtable).SetShortArrayRegion }) else {
+            return -1.0;
+        };
+        let array_len = unsafe { get_len(env, pcm) };
+        if offset.checked_add(len).map_or(true, |end| end > array_len) {
+            return -1.0;
+        }
+        let mut frame = [0i16; FRAME_SIZE];
+        unsafe { get_region(env, pcm, offset, len, frame.as_mut_ptr()) };
+        let state = unsafe { &mut *(handle as *mut MvRnnoiseState) };
+        let vad = state.process_i16(&mut frame);
+        unsafe { set_region(env, pcm, offset, len, frame.as_ptr()) };
+        vad
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

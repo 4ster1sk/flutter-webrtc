@@ -1,4 +1,5 @@
 #include "flutter_media_stream.h"
+#include "remote_audio_rnnoise_engine.h"
 
 #include <cmath>
 
@@ -570,6 +571,9 @@ void FlutterMediaStream::SelectAudioOutput(
         SanitizeDeviceIdFromAudioBuffers(deviceName, deviceGuid);
     if (device_id != "" && device_id == cur_device_id) {
       base_->audio_device_->SetPlayoutDevice(i);
+      if (base_->remote_audio_rnnoise()) {
+        base_->remote_audio_rnnoise()->SetOutputDevice(device_id);
+      }
       found = true;
       break;
     }

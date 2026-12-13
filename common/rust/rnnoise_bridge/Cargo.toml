@@ -6,10 +6,13 @@ publish = false
 
 [lib]
 name = "mv_rnnoise"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 nnnoiseless = "0.5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
 
 [profile.release]
 opt-level = 3

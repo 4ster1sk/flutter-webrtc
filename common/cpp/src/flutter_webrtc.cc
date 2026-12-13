@@ -1,4 +1,5 @@
 #include "flutter_webrtc.h"
+#include "remote_audio_rnnoise_engine.h"
 #include "flutter_data_channel.h"
 
 #include "flutter_webrtc/flutter_web_r_t_c_plugin.h"
@@ -440,8 +441,12 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string track_id = findString(params, "trackId");
     const EncodableValue enable = findEncodableValue(params, "enabled");
     RTCMediaTrack* track = MediaTrackForId(track_id);
+    const bool enabled = GetValue<bool>(enable);
     if (track != nullptr) {
-      track->set_enabled(GetValue<bool>(enable));
+      track->set_enabled(enabled);
+    }
+    if (remote_audio_rnnoise()) {
+      remote_audio_rnnoise()->SetTrackMuted(track_id, !enabled);
     }
     result->Success();
   } else if (method_call.method_name().compare("trackDispose") == 0) {
@@ -573,9 +578,63 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     auto audioTrack = static_cast<RTCAudioTrack*>(track);
+    if (remote_audio_rnnoise() &&
+        remote_audio_rnnoise()->UpdateTrackVolume(trackId, volume.value())) {
+      result->Success();
+      return;
+    }
     audioTrack->SetVolume(volume.value());
 
     result->Success();
+  } else if (method_call.method_name().compare(
+                 "setRemoteAudioNoiseSuppression") == 0) {
+    auto args = method_call.arguments();
+    if (!args) {
+      result->Error("Bad Arguments",
+                    "setRemoteAudioNoiseSuppression() Null arguments received");
+      return;
+    }
+
+    const EncodableMap params = GetValue<EncodableMap>(*args);
+    const std::string trackId = findString(params, "trackId");
+    const EncodableValue enabledVal = findEncodableValue(params, "enabled");
+    const std::optional<double> volume = maybeFindDouble(params, "volume");
+
+    if (trackId.empty()) {
+      result->Error("Bad Arguments",
+                    "setRemoteAudioNoiseSuppression() Empty track provided");
+      return;
+    }
+
+    if (!TypeIs<bool>(enabledVal)) {
+      result->Error("Bad Arguments",
+                    "setRemoteAudioNoiseSuppression() No enabled provided");
+      return;
+    }
+    const bool enabled = GetValue<bool>(enabledVal);
+
+    scoped_refptr<RTCMediaTrack> track = MediaTrackForId(trackId);
+    scoped_refptr<RTCAudioTrack> audioTrack;
+    if (track.get() != nullptr) {
+      std::string kind = track->kind().std_string();
+      if (0 != kind.compare("audio")) {
+        result->Error("setRemoteAudioNoiseSuppression",
+                      "Only audio tracks support noise suppression");
+        return;
+      }
+      audioTrack = static_cast<RTCAudioTrack*>(track.get());
+    } else if (enabled) {
+      result->Error("setRemoteAudioNoiseSuppression",
+                    "Unable to find provided track");
+      return;
+    }
+
+    const double vol = volume.has_value() ? volume.value() : -1.0;
+    const bool ok = remote_audio_rnnoise()
+                        ? remote_audio_rnnoise()->SetTrackNoiseSuppression(
+                              trackId, audioTrack, enabled, vol)
+                        : !enabled;
+    result->Success(EncodableValue(ok));
   } else if (method_call.method_name().compare("setMicInputGain") == 0) {
     if (!method_call.arguments()) {
       result->Error("Bad Arguments", "setMicInputGain() Null arguments");
