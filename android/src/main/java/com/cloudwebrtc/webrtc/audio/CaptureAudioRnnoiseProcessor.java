@@ -5,6 +5,8 @@ import android.util.Log;
 import androidx.annotation.Nullable;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * WebRTC Capture Post-Processing (ExternalAudioProcessingFactory) processor
@@ -54,7 +56,9 @@ public final class CaptureAudioRnnoiseProcessor
   private volatile boolean disposed = false;
   private volatile boolean rnnoiseEnabled = false;
   private volatile float gainLinear = 1.0f;
-  private volatile boolean pendingReset = false;
+  private final AtomicBoolean pendingReset = new AtomicBoolean(false);
+  // -1: unset, 0: bypass=false, 1: bypass=true
+  private final AtomicInteger lastBypassState = new AtomicInteger(-1);
   private volatile int sampleRateHz = 48000;
 
   public CaptureAudioRnnoiseProcessor(@Nullable AudioProcessingController controller) {
@@ -85,29 +89,33 @@ public final class CaptureAudioRnnoiseProcessor
     boolean nextRnnoise = NATIVE_LOADED && enableRnnoise;
     float nextGain = gainDbToLinear(gainDb);
 
+    if (nextRnnoise && !prevRnnoise) {
+      this.pendingReset.set(true);
+    }
     this.rnnoiseEnabled = nextRnnoise;
     this.gainLinear = nextGain;
-    if (nextRnnoise && !prevRnnoise) {
-      this.pendingReset = true;
-    }
-    updateBypassFlag();
+    updateBypassFlag(false);
   }
 
   public void setInputGainDb(double gainDb) {
     this.gainLinear = gainDbToLinear(gainDb);
-    updateBypassFlag();
+    updateBypassFlag(false);
   }
 
   public void deactivate() {
     this.rnnoiseEnabled = false;
     this.gainLinear = 1.0f;
-    this.pendingReset = true;
-    updateBypassFlag();
+    this.pendingReset.set(true);
+    updateBypassFlag(true);
   }
 
   public void dispose() {
     disposed = true;
     deactivate();
+    AudioProcessingController ctrl = this.controller;
+    if (ctrl != null) {
+      ctrl.capturePostProcessing.removeProcessor(this);
+    }
     synchronized (nativeLock) {
       if (nativeHandle != 0L) {
         nativeDestroy(nativeHandle);
@@ -116,9 +124,14 @@ public final class CaptureAudioRnnoiseProcessor
     }
   }
 
-  private void updateBypassFlag() {
+  private void updateBypassFlag(boolean force) {
     AudioProcessingController ctrl = this.controller;
     if (ctrl == null || ctrl.externalAudioProcessingFactory == null) {
+      return;
+    }
+    boolean desiredBypass = !isActive();
+    int desiredInt = desiredBypass ? 1 : 0;
+    if (!force && lastBypassState.get() == desiredInt) {
       return;
     }
     // Only bypass capture post-processing when no other external processor is registered.
@@ -132,16 +145,10 @@ public final class CaptureAudioRnnoiseProcessor
         }
       }
     }
-    if (hasOtherProcessors) {
-      try {
-        ctrl.externalAudioProcessingFactory.setBypassFlagForCapturePost(false);
-      } catch (IllegalStateException ignored) {
-        // Factory already disposed.
-      }
-      return;
-    }
+    boolean effectiveBypass = !hasOtherProcessors && desiredBypass;
     try {
-      ctrl.externalAudioProcessingFactory.setBypassFlagForCapturePost(!isActive());
+      ctrl.externalAudioProcessingFactory.setBypassFlagForCapturePost(effectiveBypass);
+      lastBypassState.set(effectiveBypass ? 1 : 0);
     } catch (IllegalStateException ignored) {
       // Factory already disposed.
     }
@@ -152,7 +159,7 @@ public final class CaptureAudioRnnoiseProcessor
     if (sampleRateHz > 0) {
       this.sampleRateHz = sampleRateHz;
     }
-    this.pendingReset = true;
+    this.pendingReset.set(true);
   }
 
   @Override
@@ -160,7 +167,7 @@ public final class CaptureAudioRnnoiseProcessor
     if (newRate > 0) {
       this.sampleRateHz = newRate;
     }
-    this.pendingReset = true;
+    this.pendingReset.set(true);
   }
 
   @Override
@@ -189,10 +196,9 @@ public final class CaptureAudioRnnoiseProcessor
         if (nativeHandle == 0L) {
           return;
         }
-        pendingReset = false;
-      } else if (pendingReset) {
+        pendingReset.set(false);
+      } else if (pendingReset.getAndSet(false)) {
         nativeReset(nativeHandle);
-        pendingReset = false;
       }
       nativeProcessFloatBuffer(
           nativeHandle, buffer, numFrames, rate, doRnnoise, gain);

@@ -201,6 +201,9 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       captureAudioRnnoiseProcessor.dispose();
       captureAudioRnnoiseProcessor = null;
     }
+    if (getUserMediaImpl != null) {
+      getUserMediaImpl.captureAudioRnnoiseProcessor = null;
+    }
     for (int i = 0; i < renders.size(); i++) {
       FlutterRTCVideoRenderer renderer = renders.valueAt(i);
       if (renderer != null) {

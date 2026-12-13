@@ -57,6 +57,7 @@ pub struct MvCaptureRnnoiseState {
     in_buf: [f32; FRAME_SIZE],
     out_buf: [f32; FRAME_SIZE],
     prev_in: f32,
+    prev_out: f32,
     last_rate: usize,
 }
 
@@ -67,6 +68,7 @@ impl MvCaptureRnnoiseState {
             in_buf: [0.0; FRAME_SIZE],
             out_buf: [0.0; FRAME_SIZE],
             prev_in: 0.0,
+            prev_out: 0.0,
             last_rate: 0,
         }
     }
@@ -74,6 +76,7 @@ impl MvCaptureRnnoiseState {
     pub fn reset(&mut self) {
         self.inner = DenoiseState::new();
         self.prev_in = 0.0;
+        self.prev_out = 0.0;
         self.last_rate = 0;
     }
 
@@ -152,11 +155,25 @@ impl MvCaptureRnnoiseState {
 
                     vad = self.inner.process_frame(&mut self.out_buf, &self.in_buf);
 
-                    // 48kHz (480) -> 32kHz (320): 3 サンプルを 2 サンプルへ縮小
+                    // 48kHz (480) -> 32kHz (320): 対称 3 タップ LPF ([0.25, 0.5, 0.25]) を
+                    // 全サンプルに通してから縮小し、偶数/奇数サンプル間の特性差と折り返しを抑える。
+                    let mut p = self.prev_out;
+                    for j in 0..FRAME_SIZE {
+                        let c = self.out_buf[j];
+                        let n = if j + 1 < FRAME_SIZE {
+                            self.out_buf[j + 1]
+                        } else {
+                            c
+                        };
+                        self.in_buf[j] = 0.25 * p + 0.5 * c + 0.25 * n;
+                        p = c;
+                    }
+                    self.prev_out = self.out_buf[FRAME_SIZE - 1];
+
                     for i in 0..160 {
                         let base = i * 3;
-                        samples[i * 2] = (self.out_buf[base] + self.out_buf[base + 1]) * 0.5;
-                        samples[i * 2 + 1] = self.out_buf[base + 2];
+                        samples[i * 2] = (self.in_buf[base] + self.in_buf[base + 1]) * 0.5;
+                        samples[i * 2 + 1] = self.in_buf[base + 2];
                     }
                 }
                 _ => {
@@ -284,7 +301,7 @@ mod android_jni {
         _env: *mut JNIEnv,
         _class: jclass,
     ) -> jlong {
-        Box::into_raw(Box::new(MvCaptureRnnoiseState::new())) as jlong
+        Box::into_raw(Box::new(MvCaptureRnnoiseState::new())) as usize as jlong
     }
 
     #[no_mangle]
@@ -294,7 +311,7 @@ mod android_jni {
         handle: jlong,
     ) {
         if handle != 0 {
-            drop(unsafe { Box::from_raw(handle as *mut MvCaptureRnnoiseState) });
+            drop(unsafe { Box::from_raw(handle as usize as *mut MvCaptureRnnoiseState) });
         }
     }
 
@@ -305,7 +322,7 @@ mod android_jni {
         handle: jlong,
     ) {
         if handle != 0 {
-            let state = unsafe { &mut *(handle as *mut MvCaptureRnnoiseState) };
+            let state = unsafe { &mut *(handle as usize as *mut MvCaptureRnnoiseState) };
             state.reset();
         }
     }
@@ -348,14 +365,14 @@ mod android_jni {
         let Some(needed_bytes) = count.checked_mul(std::mem::size_of::<f32>()) else {
             return -1.0;
         };
-        if (cap as usize) < needed_bytes {
+        if needed_bytes > isize::MAX as usize || (cap as u64) < (needed_bytes as u64) {
             return -1.0;
         }
         if (addr as usize) % std::mem::align_of::<f32>() != 0 {
             return -1.0;
         }
         let samples = unsafe { slice::from_raw_parts_mut(addr as *mut f32, count) };
-        let state = unsafe { &mut *(handle as *mut MvCaptureRnnoiseState) };
+        let state = unsafe { &mut *(handle as usize as *mut MvCaptureRnnoiseState) };
         state.process_f32(
             samples,
             sample_rate_hz as usize,

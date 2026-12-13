@@ -398,6 +398,19 @@ public class GetUserMediaImpl {
                 if ("false".equalsIgnoreCase(v)) return false;
             }
         }
+        if (map.hasKey("mandatory") && map.getType("mandatory") == ObjectType.Map) {
+            ConstraintsMap mandatory = map.getMap("mandatory");
+            if (mandatory.hasKey(key)) {
+                ObjectType type = mandatory.getType(key);
+                if (type == ObjectType.Boolean) {
+                    return mandatory.getBoolean(key);
+                } else if (type == ObjectType.String) {
+                    String v = mandatory.getString(key);
+                    if ("true".equalsIgnoreCase(v)) return true;
+                    if ("false".equalsIgnoreCase(v)) return false;
+                }
+            }
+        }
         if (map.hasKey("optional") && map.getType("optional") == ObjectType.Array) {
             ConstraintsArray optional = map.getArray("optional");
             for (int i = 0, size = optional.size(); i < size; i++) {
@@ -433,6 +446,21 @@ public class GetUserMediaImpl {
                     return Double.parseDouble(map.getString(key));
                 } catch (NumberFormatException ignored) {
                     // ignore invalid number
+                }
+            }
+        }
+        if (map.hasKey("mandatory") && map.getType("mandatory") == ObjectType.Map) {
+            ConstraintsMap mandatory = map.getMap("mandatory");
+            if (mandatory.hasKey(key)) {
+                ObjectType type = mandatory.getType(key);
+                if (type == ObjectType.Number) {
+                    return mandatory.getDouble(key);
+                } else if (type == ObjectType.String) {
+                    try {
+                        return Double.parseDouble(mandatory.getString(key));
+                    } catch (NumberFormatException ignored) {
+                        // ignore invalid number
+                    }
                 }
             }
         }
@@ -486,12 +514,17 @@ public class GetUserMediaImpl {
             }
         }
 
+        // Default to 0.0 dB when inputGainDb is omitted (matches desktop behavior where
+        // callers omit inputGainDb for unity gain).
         if (captureAudioRnnoiseProcessor != null) {
             captureAudioRnnoiseProcessor.configure(useRnnoise, inputGainDb);
         }
         if (audioDeviceModule != null && !bypassVoiceProcessing
                 && JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported()) {
-            boolean enableHwNs = !useRnnoise && (requestedNs == null || requestedNs);
+            boolean effectiveRnnoise = useRnnoise
+                    && captureAudioRnnoiseProcessor != null
+                    && CaptureAudioRnnoiseProcessor.isNativeAvailable();
+            boolean enableHwNs = !effectiveRnnoise && (requestedNs == null || requestedNs);
             audioDeviceModule.setNoiseSuppressorEnabled(enableHwNs);
         }
 
