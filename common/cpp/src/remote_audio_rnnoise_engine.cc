@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -20,8 +21,17 @@ namespace {
 
 constexpr int kSampleRate = MV_RNNOISE_SAMPLE_RATE;        // 48000
 constexpr size_t kFrameSize = MV_RNNOISE_FRAME_SIZE;       // 480 (10ms)
+constexpr int kSamplesPerMs = kSampleRate / 1000;          // 48
+constexpr int kMinJitterBufferMs = 20;
+constexpr int kMaxJitterBufferMs = 200;
 constexpr float kLimiterKnee = 0.95f;
 constexpr float kMaxVolume = 2.0f;
+
+inline int ClampJitterBufferMs(int ms) {
+  if (ms < kMinJitterBufferMs) return kMinJitterBufferMs;
+  if (ms > kMaxJitterBufferMs) return kMaxJitterBufferMs;
+  return ms;
+}
 
 inline float ApplySoftLimiter(float v) {
   const float abs_v = std::fabs(v);
@@ -72,11 +82,14 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
  public:
   TrackSink(libwebrtc::scoped_refptr<libwebrtc::RTCAudioTrack> track,
             MvRnnoiseState* rnnoise,
-            double initial_volume)
+            double initial_volume,
+            int jitter_buffer_ms)
       : track_(std::move(track)),
         rnnoise_(rnnoise),
         volume_(ClampVolume(initial_volume)),
-        muted_(track_ ? !track_->enabled() : false) {}
+        muted_(track_ ? !track_->enabled() : false) {
+    SetTargetMs(jitter_buffer_ms);
+  }
 
   ~TrackSink() override {
     if (rnnoise_) {
@@ -103,6 +116,16 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   }
 
   void Deactivate() { active_.store(false, std::memory_order_release); }
+
+  // 目標バッファ長（ms）を即時反映する。次回の MixInto から有効になる。
+  void SetTargetMs(int ms) {
+    jitter_buf_.SetTargetBuffered(static_cast<size_t>(ms) * kSamplesPerMs);
+  }
+
+  // 設定中の目標バッファ長（samples）。MixInto 前の統計表示用。
+  size_t TargetBufferedSamples() const {
+    return jitter_buf_.target_buffered_samples();
+  }
 
   RemoteAudioJitterBuffer::Stats GetJitterStats() const {
     return jitter_buf_.GetStats();
@@ -228,11 +251,80 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   RemoteAudioJitterBuffer jitter_buf_;
 };
 
-RemoteAudioRnnoiseEngine::RemoteAudioRnnoiseEngine() = default;
+RemoteAudioRnnoiseEngine::RemoteAudioRnnoiseEngine() {
+  diagnostics_running_.store(true, std::memory_order_relaxed);
+  diagnostics_thread_ =
+      std::thread(&RemoteAudioRnnoiseEngine::DiagnosticsLoop, this);
+}
 
 RemoteAudioRnnoiseEngine::~RemoteAudioRnnoiseEngine() { Shutdown(); }
 
 bool RemoteAudioRnnoiseEngine::IsAvailable() const { return true; }
+
+void RemoteAudioRnnoiseEngine::SetJitterBufferMs(int ms) {
+  const int clamped = ClampJitterBufferMs(ms);
+  jitter_buffer_ms_.store(clamped, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& kv : tracks_) {
+      kv.second->SetTargetMs(clamped);
+    }
+  }
+  std::cerr << "[RemoteAudioRnnoise] jitter buffer target = " << clamped
+            << "ms\n";
+}
+
+int RemoteAudioRnnoiseEngine::jitter_buffer_ms() const {
+  return jitter_buffer_ms_.load(std::memory_order_relaxed);
+}
+
+void RemoteAudioRnnoiseEngine::DiagnosticsLoop() {
+  std::unique_lock<std::mutex> lock(diagnostics_mutex_);
+  while (!diagnostics_stop_) {
+    const bool stopped = diagnostics_cv_.wait_for(
+        lock, std::chrono::seconds(5), [this] { return diagnostics_stop_; });
+    if (stopped) break;
+    // 統計出力中は診断スレッド用のロックを解放する（mutex_ だけを取る）。
+    lock.unlock();
+    LogTrackStats();
+    lock.lock();
+  }
+}
+
+void RemoteAudioRnnoiseEngine::StopDiagnostics() {
+  if (!diagnostics_running_.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(diagnostics_mutex_);
+    diagnostics_stop_ = true;
+  }
+  diagnostics_cv_.notify_all();
+  // join 中は mutex_ を保持しない（DiagnosticsLoop は mutex_ を取るため）。
+  if (diagnostics_thread_.joinable()) {
+    diagnostics_thread_.join();
+  }
+}
+
+void RemoteAudioRnnoiseEngine::LogTrackStats() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // トラックが無いときは何も出さない。
+  for (const auto& kv : tracks_) {
+    const auto stats = kv.second->GetJitterStats();
+    const size_t target_samples = stats.target_buffered != 0
+                                      ? stats.target_buffered
+                                      : kv.second->TargetBufferedSamples();
+    const auto to_ms = [](size_t samples) {
+      return samples / static_cast<size_t>(kSamplesPerMs);
+    };
+    std::cerr << "[RemoteAudioRnnoise] stats track=" << kv.first
+              << " target=" << to_ms(target_samples)
+              << "ms avail=" << to_ms(stats.available_samples)
+              << "ms underruns=" << stats.underrun_count
+              << " hardDrops=" << stats.hard_drop_count
+              << " overflowDrops=" << stats.overflow_drop_count << "\n";
+  }
+}
 
 void RemoteAudioRnnoiseEngine::DataCallback(ma_device* device,
                                             void* output,
@@ -351,7 +443,9 @@ bool RemoteAudioRnnoiseEngine::EnsurePlaybackStartedLocked() {
   std::cerr << "[RemoteAudioRnnoise] playback started ("
             << ma_get_backend_name(context_.backend)
             << ", internalPeriod="
-            << device_.playback.internalPeriodSizeInFrames << ")\n";
+            << device_.playback.internalPeriodSizeInFrames
+            << ", target=" << jitter_buffer_ms_.load(std::memory_order_relaxed)
+            << "ms)\n";
   return true;
 }
 
@@ -439,7 +533,8 @@ bool RemoteAudioRnnoiseEngine::SetTrackNoiseSuppression(
       return false;
     }
 
-    created = std::make_shared<TrackSink>(track, state, volume);
+    created = std::make_shared<TrackSink>(
+        track, state, volume, jitter_buffer_ms_.load(std::memory_order_relaxed));
     tracks_[track_id] = created;
     RebuildActiveSinksLocked();
   }
@@ -505,6 +600,8 @@ void RemoteAudioRnnoiseEngine::RemoveTrack(const std::string& track_id) {
 }
 
 void RemoteAudioRnnoiseEngine::Shutdown() {
+  // 診断スレッドを先に止めて join する（mutex_ は保持しない）。
+  StopDiagnostics();
   std::vector<std::shared_ptr<TrackSink>> removed;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -550,6 +647,18 @@ void RemoteAudioRnnoiseEngine::SetOutputDevice(
     const std::string& /*device_id*/) {}
 void RemoteAudioRnnoiseEngine::RemoveTrack(const std::string& /*track_id*/) {}
 void RemoteAudioRnnoiseEngine::Shutdown() {}
+void RemoteAudioRnnoiseEngine::SetJitterBufferMs(int ms) {
+  // RNNoise 非対応ビルドでは再生経路が無いため、設定値だけ保持する。
+  if (ms < 20) {
+    ms = 20;
+  } else if (ms > 200) {
+    ms = 200;
+  }
+  jitter_buffer_ms_.store(ms, std::memory_order_relaxed);
+}
+int RemoteAudioRnnoiseEngine::jitter_buffer_ms() const {
+  return jitter_buffer_ms_.load(std::memory_order_relaxed);
+}
 
 }  // namespace flutter_webrtc_plugin
 

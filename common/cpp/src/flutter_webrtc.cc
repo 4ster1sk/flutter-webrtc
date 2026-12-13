@@ -635,6 +635,34 @@ void FlutterWebRTC::HandleMethodCall(
                               trackId, audioTrack, enabled, vol)
                         : !enabled;
     result->Success(EncodableValue(ok));
+  } else if (method_call.method_name().compare(
+                 "setRemoteAudioJitterBufferMs") == 0) {
+    auto args = method_call.arguments();
+    if (!args) {
+      result->Error("Bad Arguments",
+                    "setRemoteAudioJitterBufferMs() Null arguments received");
+      return;
+    }
+
+    const EncodableMap params = GetValue<EncodableMap>(*args);
+    const EncodableValue msVal = findEncodableValue(params, "ms");
+    if (!TypeIs<int32_t>(msVal) && !TypeIs<int64_t>(msVal)) {
+      result->Error("Bad Arguments",
+                    "setRemoteAudioJitterBufferMs() No ms provided");
+      return;
+    }
+    int ms = static_cast<int>(findLongInt(params, "ms"));
+    if (ms < 20) {
+      ms = 20;
+    } else if (ms > 200) {
+      ms = 200;
+    }
+
+    if (remote_audio_rnnoise()) {
+      remote_audio_rnnoise()->SetJitterBufferMs(ms);
+    }
+    // RNNoise 非対応でも clamp 後の値を返す（呼び出し側は再起動不要）。
+    result->Success(EncodableValue(ms));
   } else if (method_call.method_name().compare("setMicInputGain") == 0) {
     if (!method_call.arguments()) {
       result->Error("Bad Arguments", "setMicInputGain() Null arguments");

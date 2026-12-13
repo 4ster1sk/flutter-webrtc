@@ -188,6 +188,97 @@ void TestFlushAndFadeIn() {
   std::cout << "[PASS] TestFlushAndFadeIn\n";
 }
 
+// 既定（未設定）では実効 target が 40ms になること。
+void TestDefaultTargetBufferedIs40ms() {
+  RemoteAudioJitterBuffer jb;
+  assert(jb.target_buffered_samples() ==
+         RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  assert(RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples == 480 * 4);
+
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+  for (int i = 0; i < 5; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  // 観測コールバック長 480 (10ms) + 30ms = 40ms なので既定値と一致する。
+  const auto stats = jb.GetStats();
+  assert(stats.target_buffered == 1920);
+  assert(stats.underrun_count == 0);
+  std::cout << "[PASS] TestDefaultTargetBufferedIs40ms (target="
+            << stats.target_buffered << ")\n";
+}
+
+// target を設定した状態で producer が 150ms 停止したときの挙動を確かめる。
+void RunProducerStopTest(size_t target_samples,
+                         bool expect_underrun,
+                         const char* label) {
+  RemoteAudioJitterBuffer jb;
+  jb.SetTargetBuffered(target_samples);
+  assert(jb.target_buffered_samples() == target_samples);
+
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+
+  // 目標値をわずかに超えるまで積んでから再生を開始する。
+  const size_t prime_frames = target_samples / in_frame.size() + 1;
+  for (size_t i = 0; i < prime_frames; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  const auto primed = jb.GetStats();
+  assert(primed.target_buffered == target_samples);
+
+  // producer を 150ms（480 samples x 15 callback）止める。
+  for (int i = 0; i < 15; ++i) {
+    std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+    jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  }
+
+  const auto stats = jb.GetStats();
+  if (expect_underrun) {
+    assert(stats.underrun_count > 0);
+  } else {
+    assert(stats.underrun_count == 0);
+    assert(stats.available_samples > 0);
+  }
+  std::cout << "[PASS] " << label << " (underruns=" << stats.underrun_count
+            << ", avail=" << stats.available_samples << ")\n";
+}
+
+void TestTargetBufferedClamp() {
+  RemoteAudioJitterBuffer jb;
+  jb.SetTargetBuffered(0);
+  assert(jb.target_buffered_samples() ==
+         RemoteAudioJitterBuffer::kMinTargetBufferedSamples);
+  assert(RemoteAudioJitterBuffer::kMinTargetBufferedSamples == 480 * 2);
+
+  jb.SetTargetBuffered(1);
+  assert(jb.target_buffered_samples() ==
+         RemoteAudioJitterBuffer::kMinTargetBufferedSamples);
+
+  jb.SetTargetBuffered(480 * 20 + 1);
+  assert(jb.target_buffered_samples() ==
+         RemoteAudioJitterBuffer::kMaxTargetBufferedSamples);
+  assert(RemoteAudioJitterBuffer::kMaxTargetBufferedSamples == 480 * 20);
+
+  jb.SetTargetBuffered(999999);
+  assert(jb.target_buffered_samples() ==
+         RemoteAudioJitterBuffer::kMaxTargetBufferedSamples);
+
+  jb.SetTargetBuffered(480 * 10);
+  assert(jb.target_buffered_samples() == 480 * 10);
+  std::cout << "[PASS] TestTargetBufferedClamp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -197,6 +288,14 @@ int main() {
   TestClockDriftCompensation(-0.005, "-0.5% consumer slower");
   TestBurstOverflowCrossfadeRecovery();
   TestFlushAndFadeIn();
+  TestDefaultTargetBufferedIs40ms();
+  // 200ms 設定では 150ms の producer 停止を吸収できる。
+  RunProducerStopTest(RemoteAudioJitterBuffer::kMaxTargetBufferedSamples, false,
+                      "Test200msTargetAbsorbs150msProducerStop");
+  // 既定 40ms では同じ 150ms 停止でアンダーランする（A/B の対照）。
+  RunProducerStopTest(RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples,
+                      true, "Test40msTargetUnderrunsOn150msProducerStop");
+  TestTargetBufferedClamp();
   std::cout << "All RemoteAudioJitterBuffer tests passed.\n";
   return 0;
 }

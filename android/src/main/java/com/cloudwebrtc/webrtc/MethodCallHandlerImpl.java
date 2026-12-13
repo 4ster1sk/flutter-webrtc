@@ -909,6 +909,18 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         result.success(ok);
         break;
       }
+      case "setRemoteAudioJitterBufferMs": {
+        Number msNum = call.argument("ms");
+        if (msNum == null) {
+          result.error(
+              "Bad Arguments", "setRemoteAudioJitterBufferMs() No ms provided", null);
+          break;
+        }
+        int clamped = RemoteAudioRnnoiseEngine.clampJitterBufferMs(msNum.intValue());
+        RemoteAudioRnnoiseEngine.getInstance().setJitterBufferMs(clamped);
+        result.success(clamped);
+        break;
+      }
       case "setMicInputGain": {
         Number gainNum = call.argument("gainDb");
         if (gainNum == null) {

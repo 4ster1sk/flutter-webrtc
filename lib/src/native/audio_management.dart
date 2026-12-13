@@ -104,6 +104,26 @@ class NativeAudioManagement {
     }
   }
 
+  /// Set the target jitter buffer length (ms) for remote RNNoise playback
+  /// (Linux / Windows / Android). Returns the clamped value applied by the
+  /// native side (20-200ms); on unsupported platforms returns [ms] unchanged.
+  ///
+  /// This is a lower bound: the effective target is
+  /// `max(ms, observedCallbackMs + 30)`.
+  static Future<int> setRemoteAudioJitterBufferMs(int ms) async {
+    if (kIsWeb) return ms;
+    try {
+      final result = await WebRTC.invokeMethod(
+        'setRemoteAudioJitterBufferMs',
+        <String, dynamic>{'ms': ms},
+      );
+      return result is int ? result : ms;
+    } on Object {
+      // Unsupported platform.
+      return ms;
+    }
+  }
+
   static Future<void> setMicrophoneMute(
       bool mute, MediaStreamTrack track) async {
     if (track.kind != 'audio') {

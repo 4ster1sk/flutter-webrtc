@@ -30,7 +30,10 @@ public final class RemoteAudioRnnoiseEngine {
   private static final int FRAME_SIZE = 480; // 10ms @ 48kHz
   private static final int RING_CAPACITY = 16384; // ~341ms (power of 2)
   private static final int RING_MASK = RING_CAPACITY - 1;
-  private static final int MIN_TARGET_BUFFERED = FRAME_SIZE * 4; // 40ms
+  private static final int SAMPLES_PER_MS = SAMPLE_RATE / 1000; // 48
+  private static final int MIN_JITTER_BUFFER_MS = 20;
+  private static final int MAX_JITTER_BUFFER_MS = 200;
+  private static final int DEFAULT_JITTER_BUFFER_MS = 40;
   private static final int MAX_OBSERVED_BURST = FRAME_SIZE * 8; // 80ms
   private static final int DEADBAND_LOW_MARGIN = FRAME_SIZE; // 10ms
   private static final int DEADBAND_HIGH_MARGIN = FRAME_SIZE * 2; // 20ms
@@ -42,9 +45,18 @@ public final class RemoteAudioRnnoiseEngine {
   private static final double RATE_SLOPE_PER_SAMPLE = 0.75 / 48000.0;
   private static final float LIMITER_KNEE = 0.95f;
   private static final float MAX_VOLUME = 2.0f;
+  /** 診断ログの間隔（5 秒）。 */
+  private static final long STATS_LOG_INTERVAL_NS = 5_000_000_000L;
 
   private static final boolean NATIVE_LOADED;
   private static final RemoteAudioRnnoiseEngine INSTANCE = new RemoteAudioRnnoiseEngine();
+
+  /**
+   * Target jitter buffer length in ms (lower bound). Written from the method
+   * channel thread and read by the playback thread; volatile is enough because
+   * each track re-reads it on every callback.
+   */
+  private static volatile int jitterBufferMs = DEFAULT_JITTER_BUFFER_MS;
 
   static {
     boolean loaded = false;
@@ -77,6 +89,30 @@ public final class RemoteAudioRnnoiseEngine {
 
   public boolean isAvailable() {
     return NATIVE_LOADED;
+  }
+
+  /**
+   * Sets the remote playback jitter buffer target (ms). The value is a lower
+   * bound: the effective target is max(ms, observedCallbackMs + 30). Takes
+   * effect for every active track from its next playback callback.
+   *
+   * @return true if the native engine is loaded (the value is kept regardless).
+   */
+  public boolean setJitterBufferMs(int ms) {
+    int clamped = clampJitterBufferMs(ms);
+    jitterBufferMs = clamped;
+    Log.d(TAG, "jitter buffer target = " + clamped + "ms");
+    return NATIVE_LOADED;
+  }
+
+  public static int clampJitterBufferMs(int ms) {
+    if (ms < MIN_JITTER_BUFFER_MS) {
+      return MIN_JITTER_BUFFER_MS;
+    }
+    if (ms > MAX_JITTER_BUFFER_MS) {
+      return MAX_JITTER_BUFFER_MS;
+    }
+    return ms;
   }
 
   public boolean setTrackNoiseSuppression(
@@ -131,7 +167,7 @@ public final class RemoteAudioRnnoiseEngine {
         return false;
       }
 
-      created = new TrackProcessor(track, handle, volume >= 0.0 ? volume : 1.0);
+      created = new TrackProcessor(trackId, track, handle, volume >= 0.0 ? volume : 1.0);
       tracks.put(trackId, created);
       rebuildSnapshotLocked();
       startPlaybackIfNeededLocked();
@@ -283,6 +319,7 @@ public final class RemoteAudioRnnoiseEngine {
 
       float[] mixBuf = new float[FRAME_SIZE];
       short[] outBuf = new short[FRAME_SIZE];
+      long nextStatsAt = System.nanoTime() + STATS_LOG_INTERVAL_NS;
 
       while (playbackRunning.get()) {
         for (int i = 0; i < FRAME_SIZE; i++) {
@@ -306,6 +343,14 @@ public final class RemoteAudioRnnoiseEngine {
         if (written < 0) {
           Log.w(TAG, "AudioTrack.write returned " + written);
           break;
+        }
+
+        long now = System.nanoTime();
+        if (now >= nextStatsAt) {
+          nextStatsAt = now + STATS_LOG_INTERVAL_NS;
+          for (TrackProcessor processor : snapshot) {
+            processor.logPeriodicStats();
+          }
         }
       }
     } catch (Exception e) {
@@ -348,6 +393,7 @@ public final class RemoteAudioRnnoiseEngine {
   }
 
   private static final class TrackProcessor implements AudioTrackSink {
+    final String trackId;
     final org.webrtc.AudioTrack track;
     private final Object nativeLock = new Object();
     private long nativeHandle;
@@ -372,6 +418,8 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicInteger writeIdx = new AtomicInteger(0);
     private boolean primed = false;
     private int observedMaxBurst = FRAME_SIZE;
+    /** 直近の mixInto で使った実効 target（samples）。診断ログ用。 */
+    private int lastTargetBuffered = DEFAULT_JITTER_BUFFER_MS * SAMPLES_PER_MS;
     private double readFrac = 0.0;
     private int fadeInRemaining = 0;
     private final short[] xfadeOld = new short[FADE_SAMPLES];
@@ -381,7 +429,12 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicInteger hardDropCount = new AtomicInteger(0);
     private final AtomicInteger overflowDropCount = new AtomicInteger(0);
 
-    TrackProcessor(org.webrtc.AudioTrack track, long nativeHandle, double initialVolume) {
+    TrackProcessor(
+        String trackId,
+        org.webrtc.AudioTrack track,
+        long nativeHandle,
+        double initialVolume) {
+      this.trackId = trackId;
       this.track = track;
       this.nativeHandle = nativeHandle;
       this.volume = clampVolume(initialVolume);
@@ -541,6 +594,23 @@ public final class RemoteAudioRnnoiseEngine {
       }
     }
 
+    /** 5 秒ごとの診断ログ用。playback スレッドからのみ呼ぶ。 */
+    void logPeriodicStats() {
+      if (!active.get()) {
+        return;
+      }
+      Log.d(TAG, "stats track=" + trackId
+          + " target=" + (lastTargetBuffered / SAMPLES_PER_MS) + "ms"
+          + " avail=" + (availableSamples() / SAMPLES_PER_MS) + "ms"
+          + " underruns=" + underrunCount.get()
+          + " hardDrops=" + hardDropCount.get()
+          + " overflowDrops=" + overflowDropCount.get());
+    }
+
+    int availableSamples() {
+      return writeIdx.get() - readIdx.get();
+    }
+
     private void writeToRing(short[] samples, int count) {
       int w = writeIdx.get();
       int r = readIdx.get();
@@ -602,7 +672,9 @@ public final class RemoteAudioRnnoiseEngine {
         observedMaxBurst = Math.min(effectiveBurst, MAX_OBSERVED_BURST);
       }
 
-      int targetBuffered = Math.max(MIN_TARGET_BUFFERED, observedMaxBurst + FRAME_SIZE * 3);
+      int targetBuffered =
+          Math.max(jitterBufferMs * SAMPLES_PER_MS, observedMaxBurst + FRAME_SIZE * 3);
+      lastTargetBuffered = targetBuffered;
       int hardDropThreshold =
           Math.max(HARD_DROP_MIN_THRESHOLD, targetBuffered + HARD_DROP_EXTRA_MARGIN);
 

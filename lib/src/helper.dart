@@ -187,6 +187,13 @@ class Helper {
         volume: volume,
       );
 
+  /// リモート音声の RNNoise 再生に使うジッターバッファの目標長（ms）を設定する
+  /// （Linux / Windows / Android）。ネイティブ側で 20〜200ms に丸められた値を返す。
+  /// これは下限値であり、実効値は「設定値」と「観測した再生コールバック長 + 30ms」の
+  /// 大きい方になる。対応していないプラットフォームでは [ms] をそのまま返す。
+  static Future<int> setRemoteAudioJitterBufferMs(int ms) =>
+      NativeAudioManagement.setRemoteAudioJitterBufferMs(ms);
+
   /// Set the microphone mute/unmute for Flutter native
   static Future<void> setMicrophoneMute(bool mute, MediaStreamTrack track) =>
       NativeAudioManagement.setMicrophoneMute(mute, track);

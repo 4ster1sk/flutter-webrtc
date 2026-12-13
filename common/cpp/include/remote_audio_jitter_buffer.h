@@ -18,7 +18,13 @@ class RemoteAudioJitterBuffer {
   static constexpr size_t kFrameSize = 480;              // 10ms @ 48kHz
   static constexpr size_t kRingCapacity = 16384;         // ~341ms (power of 2)
   static constexpr size_t kRingMask = kRingCapacity - 1;
-  static constexpr size_t kMinTargetBuffered = kFrameSize * 4;     // 40ms
+  // 目標バッファ長の下限は実行中に変更できる（デバッグ用）。
+  // 実効値は max(設定値, 観測コールバック長 + 30ms) のため、20ms を設定しても
+  // 実効値が 20ms を下回ることはない。
+  static constexpr size_t kMinTargetBufferedSamples = kFrameSize * 2;   // 20ms
+  static constexpr size_t kMaxTargetBufferedSamples = kFrameSize * 20;  // 200ms
+  static constexpr size_t kDefaultTargetBufferedSamples =
+      kFrameSize * 4;                                                // 40ms
   static constexpr size_t kMaxObservedFrameCount = kFrameSize * 8; // 80ms
   static constexpr size_t kDeadbandLowMargin = kFrameSize;         // 10ms
   static constexpr size_t kDeadbandHighMargin = kFrameSize * 2;    // 20ms
@@ -35,9 +41,27 @@ class RemoteAudioJitterBuffer {
     uint64_t overflow_drop_count = 0;
     size_t max_frame_count = 0;
     size_t available_samples = 0;
+    // 直近の MixInto で使われた実効目標バッファ長（samples）。
+    size_t target_buffered = 0;
   };
 
   RemoteAudioJitterBuffer() = default;
+
+  // May be called from any thread (e.g., a settings change on the UI thread).
+  // 目標バッファ長の下限を samples 単位で指定する。範囲外は clamp する。
+  // 実効値は次回以降の MixInto で max(設定値, 観測コールバック長 + 30ms) となる。
+  void SetTargetBuffered(size_t samples) {
+    if (samples < kMinTargetBufferedSamples) {
+      samples = kMinTargetBufferedSamples;
+    } else if (samples > kMaxTargetBufferedSamples) {
+      samples = kMaxTargetBufferedSamples;
+    }
+    target_buffered_.store(samples, std::memory_order_relaxed);
+  }
+
+  size_t target_buffered_samples() const {
+    return target_buffered_.load(std::memory_order_relaxed);
+  }
 
   // Producer-only (WebRTC audio thread).
   bool Push(const int16_t* samples, size_t count) {
@@ -89,8 +113,9 @@ class RemoteAudioJitterBuffer {
     }
 
     const size_t target_buffered =
-        (std::max)(kMinTargetBuffered,
+        (std::max)(target_buffered_.load(std::memory_order_relaxed),
                    observed_max_frame_count_ + kFrameSize * 3);
+    last_target_buffered_.store(target_buffered, std::memory_order_relaxed);
     const size_t hard_drop_threshold =
         (std::max)(kHardDropMinThreshold,
                    target_buffered + kHardDropExtraMargin);
@@ -236,6 +261,7 @@ class RemoteAudioJitterBuffer {
     s.overflow_drop_count = overflow_drop_count_.load(std::memory_order_relaxed);
     s.max_frame_count = max_frame_count_.load(std::memory_order_relaxed);
     s.available_samples = w - r;
+    s.target_buffered = last_target_buffered_.load(std::memory_order_relaxed);
     return s;
   }
 
@@ -278,6 +304,10 @@ class RemoteAudioJitterBuffer {
   std::atomic<uint64_t> hard_drop_count_{0};
   std::atomic<uint64_t> overflow_drop_count_{0};
   std::atomic<size_t> max_frame_count_{kFrameSize};
+  // 目標バッファ長の下限（samples）。任意のスレッドから変更できる。
+  std::atomic<size_t> target_buffered_{kDefaultTargetBufferedSamples};
+  // 直近の実効目標バッファ長（stats 用、consumer が書き込む）。
+  std::atomic<size_t> last_target_buffered_{kDefaultTargetBufferedSamples};
 
   // Consumer-only state.
   bool primed_ = false;

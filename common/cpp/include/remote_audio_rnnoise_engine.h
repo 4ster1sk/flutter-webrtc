@@ -2,9 +2,11 @@
 #define FLUTTER_WEBRTC_REMOTE_AUDIO_RNNOISE_ENGINE_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -59,6 +61,11 @@ class RemoteAudioRnnoiseEngine {
   // Stops playback and detaches all sinks on plugin teardown.
   void Shutdown();
 
+  // リモート RNNoise 再生ジッターバッファの目標長（ms）。20〜200 に clamp し、
+  // 現在再生中の全トラックへ即時反映する。デバッグ用途。
+  void SetJitterBufferMs(int ms);
+  int jitter_buffer_ms() const;
+
  private:
 #if defined(HAVE_MV_RNNOISE)
   class TrackSink;
@@ -70,11 +77,24 @@ class RemoteAudioRnnoiseEngine {
   void StopPlaybackLocked();
   void RebuildActiveSinksLocked();
 
+  // 5 秒ごとに各トラックの統計を stderr へ出す診断スレッド。
+  // コンストラクタで開始し Shutdown() で停止する。
+  void DiagnosticsLoop();
+  void StopDiagnostics();
+  void LogTrackStats();
+
   // Protects tracks_ and device lifecycle (never held while calling
   // RTCAudioTrack::RemoveSink).
   std::mutex mutex_;
   // Protects active_sinks_ read by the audio callback.
   std::mutex callback_mutex_;
+
+  // 診断スレッドの待機・停止用（mutex_ とは独立に扱う）。
+  std::mutex diagnostics_mutex_;
+  std::condition_variable diagnostics_cv_;
+  std::thread diagnostics_thread_;
+  bool diagnostics_stop_ = false;
+  std::atomic<bool> diagnostics_running_{false};
 
   std::unordered_map<std::string, std::shared_ptr<TrackSink>> tracks_;
   std::vector<std::shared_ptr<TrackSink>> active_sinks_;
@@ -87,6 +107,9 @@ class RemoteAudioRnnoiseEngine {
   bool device_initialized_ = false;
   bool device_started_ = false;
 #endif
+
+  // 目標バッファ長（ms）。RNNoise 非対応ビルドでも設定値は保持する。
+  std::atomic<int> jitter_buffer_ms_{40};
 };
 
 }  // namespace flutter_webrtc_plugin
