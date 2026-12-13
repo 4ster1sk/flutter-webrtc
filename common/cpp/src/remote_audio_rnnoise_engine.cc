@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <string>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -263,15 +264,20 @@ bool RemoteAudioRnnoiseEngine::IsAvailable() const { return true; }
 
 void RemoteAudioRnnoiseEngine::SetJitterBufferMs(int ms) {
   const int clamped = ClampJitterBufferMs(ms);
-  jitter_buffer_ms_.store(clamped, std::memory_order_relaxed);
+  const int prev =
+      jitter_buffer_ms_.exchange(clamped, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& kv : tracks_) {
       kv.second->SetTargetMs(clamped);
     }
   }
-  std::cerr << "[RemoteAudioRnnoise] jitter buffer target = " << clamped
-            << "ms\n";
+  // 値を下げた直後は avail が hard_drop_threshold を超え、1 回だけ
+  // ハードドロップ（2.5ms クロスフェード）が走ることがある。
+  if (prev != clamped) {
+    std::cerr << "[RemoteAudioRnnoise] jitter buffer target = " << clamped
+              << "ms\n";
+  }
 }
 
 int RemoteAudioRnnoiseEngine::jitter_buffer_ms() const {
@@ -307,22 +313,36 @@ void RemoteAudioRnnoiseEngine::StopDiagnostics() {
 }
 
 void RemoteAudioRnnoiseEngine::LogTrackStats() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  // トラックが無いときは何も出さない。
-  for (const auto& kv : tracks_) {
-    const auto stats = kv.second->GetJitterStats();
-    const size_t target_samples = stats.target_buffered != 0
-                                      ? stats.target_buffered
-                                      : kv.second->TargetBufferedSamples();
-    const auto to_ms = [](size_t samples) {
-      return samples / static_cast<size_t>(kSamplesPerMs);
-    };
-    std::cerr << "[RemoteAudioRnnoise] stats track=" << kv.first
-              << " target=" << to_ms(target_samples)
-              << "ms avail=" << to_ms(stats.available_samples)
-              << "ms underruns=" << stats.underrun_count
-              << " hardDrops=" << stats.hard_drop_count
-              << " overflowDrops=" << stats.overflow_drop_count << "\n";
+  // ロック保持中は文字列を組み立てるだけにして、stderr の詰まりで mutex_ を
+  // 長時間握らないようにする（スライダー変更やトラック追加を待たせない）。
+  std::string out;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& kv : tracks_) {
+      const auto stats = kv.second->GetJitterStats();
+      const size_t target_samples = stats.target_buffered != 0
+                                        ? stats.target_buffered
+                                        : kv.second->TargetBufferedSamples();
+      const auto to_ms = [](size_t samples) {
+        return samples / static_cast<size_t>(kSamplesPerMs);
+      };
+      out += "[RemoteAudioRnnoise] stats track=";
+      out += kv.first;
+      out += " target=";
+      out += std::to_string(to_ms(target_samples));
+      out += "ms avail=";
+      out += std::to_string(to_ms(stats.available_samples));
+      out += "ms underruns=";
+      out += std::to_string(stats.underrun_count);
+      out += " hardDrops=";
+      out += std::to_string(stats.hard_drop_count);
+      out += " overflowDrops=";
+      out += std::to_string(stats.overflow_drop_count);
+      out += "\n";
+    }
+  }
+  if (!out.empty()) {
+    std::cerr << out;
   }
 }
 

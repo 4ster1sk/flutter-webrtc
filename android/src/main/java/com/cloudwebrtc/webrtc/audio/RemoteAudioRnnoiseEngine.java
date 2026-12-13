@@ -4,6 +4,8 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
 
@@ -84,6 +86,8 @@ public final class RemoteAudioRnnoiseEngine {
   @Nullable
   private Thread playbackThread;
   private final AtomicBoolean playbackRunning = new AtomicBoolean(false);
+  // 統計ログは音声スレッド（URGENT_AUDIO）ではなくメインスレッドで出す。
+  private final Handler statsHandler = new Handler(Looper.getMainLooper());
 
   private RemoteAudioRnnoiseEngine() {}
 
@@ -348,9 +352,13 @@ public final class RemoteAudioRnnoiseEngine {
         long now = System.nanoTime();
         if (now >= nextStatsAt) {
           nextStatsAt = now + STATS_LOG_INTERVAL_NS;
-          for (TrackProcessor processor : snapshot) {
-            processor.logPeriodicStats();
-          }
+          // logd の書き込みで音声スレッドを止めないよう、ログは別スレッドへ委譲する。
+          final TrackProcessor[] statsSnapshot = snapshot;
+          statsHandler.post(() -> {
+            for (TrackProcessor processor : statsSnapshot) {
+              processor.logPeriodicStats();
+            }
+          });
         }
       }
     } catch (Exception e) {
@@ -419,7 +427,8 @@ public final class RemoteAudioRnnoiseEngine {
     private boolean primed = false;
     private int observedMaxBurst = FRAME_SIZE;
     /** 直近の mixInto で使った実効 target（samples）。診断ログ用。 */
-    private int lastTargetBuffered = DEFAULT_JITTER_BUFFER_MS * SAMPLES_PER_MS;
+    private volatile int lastTargetBuffered =
+        DEFAULT_JITTER_BUFFER_MS * SAMPLES_PER_MS;
     private double readFrac = 0.0;
     private int fadeInRemaining = 0;
     private final short[] xfadeOld = new short[FADE_SAMPLES];

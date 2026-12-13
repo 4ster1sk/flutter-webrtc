@@ -279,6 +279,36 @@ void TestTargetBufferedClamp() {
   std::cout << "[PASS] TestTargetBufferedClamp\n";
 }
 
+// プライム済みのバッファでも、途中の目標値変更が次の MixInto から効くこと。
+void TestTargetChangeWhilePrimed() {
+  RemoteAudioJitterBuffer jb;
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+
+  for (int i = 0; i < 5; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  assert(jb.GetStats().target_buffered == 1920);
+
+  // 再生中に 100ms へ上げる。
+  jb.SetTargetBuffered(480 * 10);
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  assert(jb.GetStats().target_buffered == 480 * 10);
+
+  // 再生中に 20ms へ下げても、観測 10ms + 30ms = 40ms が下限になる。
+  jb.SetTargetBuffered(480 * 2);
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  assert(jb.GetStats().target_buffered == 1920);
+
+  std::cout << "[PASS] TestTargetChangeWhilePrimed\n";
+}
+
 }  // namespace
 
 int main() {
@@ -296,6 +326,7 @@ int main() {
   RunProducerStopTest(RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples,
                       true, "Test40msTargetUnderrunsOn150msProducerStop");
   TestTargetBufferedClamp();
+  TestTargetChangeWhilePrimed();
   std::cout << "All RemoteAudioJitterBuffer tests passed.\n";
   return 0;
 }
