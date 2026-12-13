@@ -3,6 +3,7 @@ package com.cloudwebrtc.webrtc.audio;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.os.Build;
 import android.os.Process;
 import android.util.Log;
 
@@ -27,10 +28,18 @@ public final class RemoteAudioRnnoiseEngine {
   private static final String TAG = "RemoteAudioRnnoise";
   private static final int SAMPLE_RATE = 48000;
   private static final int FRAME_SIZE = 480; // 10ms @ 48kHz
-  private static final int RING_CAPACITY = 4096; // ~85ms (power of 2)
+  private static final int RING_CAPACITY = 16384; // ~341ms (power of 2)
   private static final int RING_MASK = RING_CAPACITY - 1;
-  private static final int PREROLL_SAMPLES = FRAME_SIZE * 2; // 20ms
-  private static final int MAX_BUFFERED_SAMPLES = FRAME_SIZE * 6; // 60ms
+  private static final int MIN_TARGET_BUFFERED = FRAME_SIZE * 4; // 40ms
+  private static final int MAX_OBSERVED_BURST = FRAME_SIZE * 8; // 80ms
+  private static final int DEADBAND_LOW_MARGIN = FRAME_SIZE; // 10ms
+  private static final int DEADBAND_HIGH_MARGIN = FRAME_SIZE * 2; // 20ms
+  private static final int HARD_DROP_MIN_THRESHOLD = FRAME_SIZE * 12; // 120ms
+  private static final int HARD_DROP_EXTRA_MARGIN = FRAME_SIZE * 8; // 80ms
+  private static final int FADE_SAMPLES = 120; // 2.5ms
+  private static final double MIN_RATE_ADJUST = 0.002; // 0.2%
+  private static final double MAX_RATE_ADJUST = 0.015; // 1.5%
+  private static final double RATE_SLOPE_PER_SAMPLE = 0.75 / 48000.0;
   private static final float LIMITER_KNEE = 0.95f;
   private static final float MAX_VOLUME = 2.0f;
 
@@ -212,6 +221,7 @@ public final class RemoteAudioRnnoiseEngine {
       double vol = explicitVolume >= 0.0 ? explicitVolume : processor.getVolume();
       safeSetVolume(processor.track, vol);
     }
+    processor.logStatsIfAny();
     processor.releaseNative();
   }
 
@@ -246,10 +256,11 @@ public final class RemoteAudioRnnoiseEngine {
     int minBufBytes = AudioTrack.getMinBufferSize(
         SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
     int targetBytes = Math.max(minBufBytes, FRAME_SIZE * 2 * 4); // >= 40ms
+    int burstFrames = Math.max(FRAME_SIZE, Math.min(targetBytes / 2, MAX_OBSERVED_BURST));
 
     AudioTrack audioTrack = null;
     try {
-      audioTrack = new AudioTrack.Builder()
+      AudioTrack.Builder builder = new AudioTrack.Builder()
           .setAudioAttributes(
               new AudioAttributes.Builder()
                   .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -262,8 +273,11 @@ public final class RemoteAudioRnnoiseEngine {
                   .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                   .build())
           .setBufferSizeInBytes(targetBytes)
-          .setTransferMode(AudioTrack.MODE_STREAM)
-          .build();
+          .setTransferMode(AudioTrack.MODE_STREAM);
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+      }
+      audioTrack = builder.build();
 
       audioTrack.play();
 
@@ -276,7 +290,7 @@ public final class RemoteAudioRnnoiseEngine {
         }
         TrackProcessor[] snapshot = activeSnapshot;
         for (TrackProcessor processor : snapshot) {
-          processor.mixInto(mixBuf, FRAME_SIZE);
+          processor.mixInto(mixBuf, FRAME_SIZE, burstFrames);
         }
         for (int i = 0; i < FRAME_SIZE; i++) {
           float limited = applySoftLimiter(mixBuf[i]);
@@ -357,6 +371,15 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicInteger readIdx = new AtomicInteger(0);
     private final AtomicInteger writeIdx = new AtomicInteger(0);
     private boolean primed = false;
+    private int observedMaxBurst = FRAME_SIZE;
+    private double readFrac = 0.0;
+    private int fadeInRemaining = 0;
+    private final short[] xfadeOld = new short[FADE_SAMPLES];
+    private int xfadeRemaining = 0;
+    private int xfadeTotal = 0;
+    private final AtomicInteger underrunCount = new AtomicInteger(0);
+    private final AtomicInteger hardDropCount = new AtomicInteger(0);
+    private final AtomicInteger overflowDropCount = new AtomicInteger(0);
 
     TrackProcessor(org.webrtc.AudioTrack track, long nativeHandle, double initialVolume) {
       this.track = track;
@@ -509,12 +532,22 @@ public final class RemoteAudioRnnoiseEngine {
       }
     }
 
+    void logStatsIfAny() {
+      int u = underrunCount.get();
+      int h = hardDropCount.get();
+      int o = overflowDropCount.get();
+      if (u > 0 || h > 0 || o > 0) {
+        Log.d(TAG, "track stats: underruns=" + u + " hardDrops=" + h + " overflowDrops=" + o);
+      }
+    }
+
     private void writeToRing(short[] samples, int count) {
       int w = writeIdx.get();
       int r = readIdx.get();
       int used = w - r;
       int freeSpace = used < RING_CAPACITY ? (RING_CAPACITY - used) : 0;
       if (freeSpace < count) {
+        overflowDropCount.incrementAndGet();
         return;
       }
       for (int i = 0; i < count; i++) {
@@ -523,49 +556,177 @@ public final class RemoteAudioRnnoiseEngine {
       writeIdx.lazySet(w + count);
     }
 
-    void mixInto(float[] mixBuf, int frameCount) {
-      if (!active.get()) {
+    private void resetConsumerStateLocked() {
+      readIdx.lazySet(writeIdx.get());
+      primed = false;
+      readFrac = 0.0;
+      fadeInRemaining = 0;
+      xfadeRemaining = 0;
+      xfadeTotal = 0;
+    }
+
+    private float applyTransitions(
+        float s, int sampleIdx, boolean underrun, int fadeOutStart, int fadeOutLen) {
+      if (xfadeRemaining > 0 && xfadeTotal > 0) {
+        int xfadeIdx = xfadeTotal - xfadeRemaining;
+        float alpha = (float) (xfadeIdx + 1) / (float) xfadeTotal;
+        float oldS = xfadeOld[xfadeIdx];
+        s = oldS * (1.0f - alpha) + s * alpha;
+        xfadeRemaining--;
+      }
+      if (fadeInRemaining > 0) {
+        int fiIdx = FADE_SAMPLES - fadeInRemaining;
+        float gainIn = (float) (fiIdx + 1) / (float) FADE_SAMPLES;
+        s *= gainIn;
+        fadeInRemaining--;
+      }
+      if (underrun && fadeOutLen > 0 && sampleIdx >= fadeOutStart) {
+        int rem = fadeOutLen - (sampleIdx - fadeOutStart);
+        float gainOut = (float) (rem - 1) / (float) fadeOutLen;
+        s *= gainOut;
+      }
+      return s;
+    }
+
+    void mixInto(float[] mixBuf, int frameCount, int minBurstFrames) {
+      if (!active.get() || frameCount <= 0) {
         return;
       }
       if (flushRequested.getAndSet(false) || muted) {
-        readIdx.lazySet(writeIdx.get());
-        primed = false;
+        resetConsumerStateLocked();
         return;
       }
+
+      int effectiveBurst = Math.max(frameCount, minBurstFrames);
+      if (effectiveBurst > observedMaxBurst) {
+        observedMaxBurst = Math.min(effectiveBurst, MAX_OBSERVED_BURST);
+      }
+
+      int targetBuffered = Math.max(MIN_TARGET_BUFFERED, observedMaxBurst + FRAME_SIZE * 3);
+      int hardDropThreshold =
+          Math.max(HARD_DROP_MIN_THRESHOLD, targetBuffered + HARD_DROP_EXTRA_MARGIN);
 
       int r = readIdx.get();
       int w = writeIdx.get();
       int avail = w - r;
 
       if (!primed) {
-        if (avail < PREROLL_SAMPLES) {
+        if (avail < targetBuffered) {
           return;
         }
         primed = true;
+        readFrac = 0.0;
+        fadeInRemaining = FADE_SAMPLES;
+        xfadeRemaining = 0;
+        xfadeTotal = 0;
       }
 
-      if (avail > MAX_BUFFERED_SAMPLES) {
-        int drop = avail - PREROLL_SAMPLES;
-        r += drop;
-        avail -= drop;
+      if (avail > hardDropThreshold) {
+        int newR = w - targetBuffered;
+        int xfadeLen = Math.min(FADE_SAMPLES, avail);
+        for (int i = 0; i < xfadeLen; i++) {
+          xfadeOld[i] = ring[(r + i) & RING_MASK];
+        }
+        xfadeTotal = xfadeLen;
+        xfadeRemaining = xfadeLen;
+        r = newR;
+        avail = w - r;
+        readFrac = 0.0;
+        hardDropCount.incrementAndGet();
       }
 
-      int toRead = Math.min(frameCount, avail);
-      if (toRead == 0) {
+      if (avail <= 0) {
         primed = false;
+        readFrac = 0.0;
+        underrunCount.incrementAndGet();
         return;
       }
 
+      int lowBand = Math.max(0, targetBuffered - DEADBAND_LOW_MARGIN);
+      int highBand = targetBuffered + DEADBAND_HIGH_MARGIN;
+
+      double rate = 1.0;
+      if (avail > highBand) {
+        double excess = avail - highBand;
+        double adj = Math.max(
+            MIN_RATE_ADJUST, Math.min(MAX_RATE_ADJUST, excess * RATE_SLOPE_PER_SAMPLE));
+        rate = 1.0 + adj;
+      } else if (avail < lowBand) {
+        double deficit = lowBand - avail;
+        double adj = Math.max(
+            MIN_RATE_ADJUST, Math.min(MAX_RATE_ADJUST, deficit * RATE_SLOPE_PER_SAMPLE));
+        rate = 1.0 - adj;
+      }
+
       float gain = volume;
-      if (gain > 0.0001f) {
-        float scale = gain / 32768.0f;
+      boolean applyGain = gain > 0.0001f;
+      float scale = gain / 32768.0f;
+
+      if (rate == 1.0 && readFrac < 1e-6) {
+        int toRead = Math.min(frameCount, avail);
+        boolean underrun = toRead < frameCount;
+        int fadeOutLen = underrun ? Math.min(toRead, FADE_SAMPLES) : 0;
+        int fadeOutStart = toRead - fadeOutLen;
+
         for (int i = 0; i < toRead; i++) {
-          mixBuf[i] += ring[(r + i) & RING_MASK] * scale;
+          float s = ring[(r + i) & RING_MASK];
+          s = applyTransitions(s, i, underrun, fadeOutStart, fadeOutLen);
+          if (applyGain) {
+            mixBuf[i] += s * scale;
+          }
+        }
+        readIdx.lazySet(r + toRead);
+        readFrac = 0.0;
+        if (underrun) {
+          primed = false;
+          underrunCount.incrementAndGet();
+        }
+        return;
+      }
+
+      double pos = readFrac;
+      int maxOut = 0;
+      if (pos < (double) avail) {
+        double span = (double) avail - 1e-9 - pos;
+        if (span >= 0.0) {
+          maxOut = (int) Math.floor(span / rate) + 1;
+          if (maxOut > frameCount) {
+            maxOut = frameCount;
+          }
         }
       }
-      readIdx.lazySet(r + toRead);
-      if (toRead < frameCount) {
+
+      boolean underrun = maxOut < frameCount;
+      int fadeOutLen = underrun ? Math.min(maxOut, FADE_SAMPLES) : 0;
+      int fadeOutStart = maxOut - fadeOutLen;
+
+      for (int i = 0; i < maxOut; i++) {
+        int idx = (int) pos;
+        double frac = pos - idx;
+        float s0 = ring[(r + idx) & RING_MASK];
+        float s1 = (idx + 1 < avail) ? ring[(r + idx + 1) & RING_MASK] : s0;
+        float s = s0 + (float) frac * (s1 - s0);
+        s = applyTransitions(s, i, underrun, fadeOutStart, fadeOutLen);
+        if (applyGain) {
+          mixBuf[i] += s * scale;
+        }
+        pos += rate;
+      }
+
+      int advance = (int) pos;
+      if (advance > avail) {
+        advance = avail;
+        pos = avail;
+      }
+      readFrac = pos - advance;
+      if (rate == 1.0 && readFrac < 1e-4) {
+        readFrac = 0.0;
+      }
+      readIdx.lazySet(r + advance);
+      if (underrun) {
         primed = false;
+        readFrac = 0.0;
+        underrunCount.incrementAndGet();
       }
     }
   }

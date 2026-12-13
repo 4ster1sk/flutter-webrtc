@@ -1,4 +1,5 @@
 #include "remote_audio_rnnoise_engine.h"
+#include "remote_audio_jitter_buffer.h"
 
 #if defined(HAVE_MV_RNNOISE)
 
@@ -19,10 +20,6 @@ namespace {
 
 constexpr int kSampleRate = MV_RNNOISE_SAMPLE_RATE;        // 48000
 constexpr size_t kFrameSize = MV_RNNOISE_FRAME_SIZE;       // 480 (10ms)
-constexpr size_t kRingCapacity = 4096;                     // ~85ms @ 48kHz (power of 2)
-constexpr size_t kRingMask = kRingCapacity - 1;
-constexpr size_t kPrerollSamples = kFrameSize * 2;         // 20ms initial preroll
-constexpr size_t kMaxBufferedSamples = kFrameSize * 6;     // 60ms cap to avoid latency drift
 constexpr float kLimiterKnee = 0.95f;
 constexpr float kMaxVolume = 2.0f;
 
@@ -101,11 +98,15 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   void SetMuted(bool muted) {
     muted_.store(muted, std::memory_order_relaxed);
     if (muted) {
-      flush_requested_.store(true, std::memory_order_release);
+      jitter_buf_.RequestFlush();
     }
   }
 
   void Deactivate() { active_.store(false, std::memory_order_release); }
+
+  RemoteAudioJitterBuffer::Stats GetJitterStats() const {
+    return jitter_buf_.GetStats();
+  }
 
   void OnData(const void* audio_data,
               int bits_per_sample,
@@ -181,52 +182,13 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   void MixInto(float* mix_buf, size_t frame_count) {
     if (!active_.load(std::memory_order_acquire)) return;
 
-    if (flush_requested_.exchange(false, std::memory_order_acq_rel)) {
-      const size_t w = write_idx_.load(std::memory_order_acquire);
-      read_idx_.store(w, std::memory_order_release);
-      primed_ = false;
-    }
-
     if (muted_.load(std::memory_order_relaxed)) {
-      const size_t w = write_idx_.load(std::memory_order_acquire);
-      read_idx_.store(w, std::memory_order_release);
-      primed_ = false;
-      return;
-    }
-
-    size_t r = read_idx_.load(std::memory_order_relaxed);
-    const size_t w = write_idx_.load(std::memory_order_acquire);
-    size_t avail = w - r;
-
-    if (!primed_) {
-      if (avail < kPrerollSamples) return;
-      primed_ = true;
-    }
-
-    // Drop oldest samples if buffer grew beyond latency cap.
-    if (avail > kMaxBufferedSamples) {
-      const size_t drop = avail - kPrerollSamples;
-      r += drop;
-      avail -= drop;
-    }
-
-    const size_t to_read = (std::min)(frame_count, avail);
-    if (to_read == 0) {
-      primed_ = false;
+      jitter_buf_.FlushImmediate();
       return;
     }
 
     const float gain = volume_.load(std::memory_order_relaxed);
-    if (gain > 0.0001f) {
-      const float scale = gain / 32768.0f;
-      for (size_t i = 0; i < to_read; ++i) {
-        mix_buf[i] += static_cast<float>(ring_[(r + i) & kRingMask]) * scale;
-      }
-    }
-    read_idx_.store(r + to_read, std::memory_order_release);
-    if (to_read < frame_count) {
-      primed_ = false;
-    }
+    jitter_buf_.MixInto(mix_buf, frame_count, gain);
   }
 
  private:
@@ -242,27 +204,10 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
 
       if (accum_len_ == kFrameSize) {
         mv_rnnoise_process_i16(rnnoise_, accum_.data(), kFrameSize);
-        WriteToRing(accum_.data(), kFrameSize);
+        jitter_buf_.Push(accum_.data(), kFrameSize);
         accum_len_ = 0;
       }
     }
-  }
-
-  void WriteToRing(const int16_t* samples, size_t count) {
-    const size_t w = write_idx_.load(std::memory_order_relaxed);
-    const size_t r = read_idx_.load(std::memory_order_acquire);
-    const size_t used = w - r;
-    const size_t free_space =
-        (used < kRingCapacity) ? (kRingCapacity - used) : 0;
-    if (free_space < count) {
-      // Consumer fell behind; drop this frame rather than overwriting unread
-      // data across threads.
-      return;
-    }
-    for (size_t i = 0; i < count; ++i) {
-      ring_[(w + i) & kRingMask] = samples[i];
-    }
-    write_idx_.store(w + count, std::memory_order_release);
   }
 
   libwebrtc::scoped_refptr<libwebrtc::RTCAudioTrack> track_;
@@ -270,7 +215,6 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   std::atomic<float> volume_{1.0f};
   std::atomic<bool> muted_{false};
   std::atomic<bool> active_{true};
-  std::atomic<bool> flush_requested_{false};
 
   // Producer-only (WebRTC audio thread) state.
   std::vector<int16_t> mono_scratch_;
@@ -281,12 +225,7 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   double resample_pos_ = 0.0;
   int16_t prev_sample_ = 0;
 
-  // Lock-free SPSC ring buffer.
-  std::array<int16_t, kRingCapacity> ring_{};
-  std::atomic<size_t> read_idx_{0};
-  std::atomic<size_t> write_idx_{0};
-  // Consumer-only (miniaudio callback thread) state.
-  bool primed_ = false;
+  RemoteAudioJitterBuffer jitter_buf_;
 };
 
 RemoteAudioRnnoiseEngine::RemoteAudioRnnoiseEngine() = default;
@@ -379,13 +318,14 @@ bool RemoteAudioRnnoiseEngine::EnsurePlaybackStartedLocked() {
   cfg.playback.channels = 1;
   cfg.sampleRate = kSampleRate;
   cfg.periodSizeInFrames = kFrameSize;
+  cfg.periods = 3;
   cfg.dataCallback = &RemoteAudioRnnoiseEngine::DataCallback;
   cfg.pUserData = this;
   if (has_matched_id) {
     cfg.playback.pDeviceID = &matched_id;
   }
 
-  mix_scratch_.assign(kFrameSize * 4, 0.0f);
+  mix_scratch_.assign(kFrameSize * 8, 0.0f);
 
   ma_result res = ma_device_init(&context_, &cfg, &device_);
   if (res != MA_SUCCESS && has_matched_id) {
@@ -408,6 +348,10 @@ bool RemoteAudioRnnoiseEngine::EnsurePlaybackStartedLocked() {
     return false;
   }
   device_started_ = true;
+  std::cerr << "[RemoteAudioRnnoise] playback started ("
+            << ma_get_backend_name(context_.backend)
+            << ", internalPeriod="
+            << device_.playback.internalPeriodSizeInFrames << ")\n";
   return true;
 }
 
@@ -447,6 +391,15 @@ bool RemoteAudioRnnoiseEngine::SetTrackNoiseSuppression(
       }
     }
     if (removed && removed->track()) {
+      const auto stats = removed->GetJitterStats();
+      if (stats.underrun_count > 0 || stats.hard_drop_count > 0 ||
+          stats.overflow_drop_count > 0) {
+        std::cerr << "[RemoteAudioRnnoise] track " << track_id
+                  << " stats: underruns=" << stats.underrun_count
+                  << " hardDrops=" << stats.hard_drop_count
+                  << " overflowDrops=" << stats.overflow_drop_count
+                  << " maxFrameCount=" << stats.max_frame_count << "\n";
+      }
       removed->track()->RemoveSink(removed.get());
       removed->track()->SetVolume(volume >= 0.0 ? volume : removed->volume());
     } else if (track && volume >= 0.0) {
