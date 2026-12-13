@@ -49,6 +49,44 @@ inline float ClampVolume(double v) {
   return static_cast<float>(v);
 }
 
+// 区間統計用の atomic 最小/最大更新（CAS ループ）。
+// 高頻度（音声コールバック）から呼ばれるためロックは使わない。
+inline void UpdateAtomicMin(std::atomic<size_t>& target, size_t value) {
+  size_t prev = target.load(std::memory_order_relaxed);
+  while (value < prev) {
+    if (target.compare_exchange_weak(prev, value, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
+
+inline void UpdateAtomicMax(std::atomic<size_t>& target, size_t value) {
+  size_t prev = target.load(std::memory_order_relaxed);
+  while (value > prev) {
+    if (target.compare_exchange_weak(prev, value, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
+
+inline void UpdateAtomicMaxU64(std::atomic<uint64_t>& target, uint64_t value) {
+  uint64_t prev = target.load(std::memory_order_relaxed);
+  while (value > prev) {
+    if (target.compare_exchange_weak(prev, value, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
+
+inline int64_t SteadyNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 std::string NativePlaybackDeviceIdString(ma_backend backend,
                                          const ma_device_id& id) {
 #if defined(__linux__)
@@ -132,6 +170,48 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     return jitter_buf_.GetStats();
   }
 
+  // 5 秒区間の producer/consumer レート統計。診断スレッドが 1 度だけ取得し、
+  // 取得と同時にカウンタを 0（min は SIZE_MAX）へリセットする。
+  // producer: OnData を呼ぶ WebRTC 音声スレッド。consumer: MixInto を呼ぶ
+  // miniaudio 再生コールバック。
+  struct LiveStats {
+    uint64_t pushed_samples = 0;
+    uint64_t ondata_calls = 0;
+    uint64_t max_gap_ns = 0;
+    int last_input_rate = 0;
+    uint64_t consumed_samples = 0;
+    uint64_t mix_calls = 0;
+    bool has_cb = false;
+    size_t cb_min = 0;
+    size_t cb_max = 0;
+    bool has_avail = false;
+    size_t avail_min = 0;
+    size_t avail_max = 0;
+  };
+
+  LiveStats TakeLiveStats() {
+    LiveStats s;
+    s.pushed_samples = pushed_samples_.exchange(0, std::memory_order_relaxed);
+    s.ondata_calls = ondata_calls_.exchange(0, std::memory_order_relaxed);
+    s.max_gap_ns = max_gap_ns_.exchange(0, std::memory_order_relaxed);
+    s.last_input_rate = last_input_rate_.exchange(0, std::memory_order_relaxed);
+    s.consumed_samples =
+        consumed_samples_.exchange(0, std::memory_order_relaxed);
+    s.mix_calls = mix_calls_.exchange(0, std::memory_order_relaxed);
+    const size_t cb_min = cb_min_.exchange(SIZE_MAX, std::memory_order_relaxed);
+    const size_t cb_max = cb_max_.exchange(0, std::memory_order_relaxed);
+    s.has_cb = cb_min != SIZE_MAX;
+    s.cb_min = s.has_cb ? cb_min : 0;
+    s.cb_max = s.has_cb ? cb_max : 0;
+    const size_t avail_min =
+        avail_min_.exchange(SIZE_MAX, std::memory_order_relaxed);
+    const size_t avail_max = avail_max_.exchange(0, std::memory_order_relaxed);
+    s.has_avail = avail_min != SIZE_MAX;
+    s.avail_min = s.has_avail ? avail_min : 0;
+    s.avail_max = s.has_avail ? avail_max : 0;
+    return s;
+  }
+
   void OnData(const void* audio_data,
               int bits_per_sample,
               int sample_rate,
@@ -148,6 +228,16 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
       accum_len_ = 0;
       return;
     }
+
+    // 診断: 有効な OnData のみを区間集計する（muted/不正データは上で return）。
+    const int64_t now_ns = SteadyNowNs();
+    const int64_t prev_ns =
+        last_ondata_ns_.exchange(now_ns, std::memory_order_relaxed);
+    if (prev_ns > 0 && now_ns > prev_ns) {
+      UpdateAtomicMaxU64(max_gap_ns_, static_cast<uint64_t>(now_ns - prev_ns));
+    }
+    ondata_calls_.fetch_add(1, std::memory_order_relaxed);
+    last_input_rate_.store(sample_rate, std::memory_order_relaxed);
 
     // Downmix to mono into scratch buffer.
     mono_scratch_.resize(number_of_frames);
@@ -206,6 +296,16 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   void MixInto(float* mix_buf, size_t frame_count) {
     if (!active_.load(std::memory_order_acquire)) return;
 
+    // 診断: デバイスが要求したフレーム数を毎回数える（primed 前の無音でも
+    // 「consumer が回っているか」を見たいので primed/muted 判定より前に置く）。
+    const size_t avail_now = jitter_buf_.GetStats().available_samples;
+    consumed_samples_.fetch_add(frame_count, std::memory_order_relaxed);
+    mix_calls_.fetch_add(1, std::memory_order_relaxed);
+    UpdateAtomicMin(cb_min_, frame_count);
+    UpdateAtomicMax(cb_max_, frame_count);
+    UpdateAtomicMin(avail_min_, avail_now);
+    UpdateAtomicMax(avail_max_, avail_now);
+
     if (muted_.load(std::memory_order_relaxed)) {
       jitter_buf_.FlushImmediate();
       return;
@@ -228,7 +328,9 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
 
       if (accum_len_ == kFrameSize) {
         mv_rnnoise_process_i16(rnnoise_, accum_.data(), kFrameSize);
-        jitter_buf_.Push(accum_.data(), kFrameSize);
+        if (jitter_buf_.Push(accum_.data(), kFrameSize)) {
+          pushed_samples_.fetch_add(kFrameSize, std::memory_order_relaxed);
+        }
         accum_len_ = 0;
       }
     }
@@ -248,6 +350,21 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   int last_sample_rate_ = 0;
   double resample_pos_ = 0.0;
   int16_t prev_sample_ = 0;
+
+  // 区間統計（すべて atomic。診断スレッドが TakeLiveStats で exchange する）。
+  // producer 側: OnData を呼ぶ WebRTC 音声スレッドのみが更新する。
+  std::atomic<uint64_t> pushed_samples_{0};
+  std::atomic<uint64_t> ondata_calls_{0};
+  std::atomic<uint64_t> max_gap_ns_{0};
+  std::atomic<int64_t> last_ondata_ns_{0};
+  std::atomic<int> last_input_rate_{0};
+  // consumer 側: MixInto を呼ぶ miniaudio 再生コールバックのみが更新する。
+  std::atomic<uint64_t> consumed_samples_{0};
+  std::atomic<uint64_t> mix_calls_{0};
+  std::atomic<size_t> cb_min_{SIZE_MAX};
+  std::atomic<size_t> cb_max_{0};
+  std::atomic<size_t> avail_min_{SIZE_MAX};
+  std::atomic<size_t> avail_max_{0};
 
   RemoteAudioJitterBuffer jitter_buf_;
 };
@@ -286,13 +403,19 @@ int RemoteAudioRnnoiseEngine::jitter_buffer_ms() const {
 
 void RemoteAudioRnnoiseEngine::DiagnosticsLoop() {
   std::unique_lock<std::mutex> lock(diagnostics_mutex_);
+  auto last_log = std::chrono::steady_clock::now();
   while (!diagnostics_stop_) {
     const bool stopped = diagnostics_cv_.wait_for(
         lock, std::chrono::seconds(5), [this] { return diagnostics_stop_; });
     if (stopped) break;
-    // 統計出力中は診断スレッド用のロックを解放する（mutex_ だけを取る）。
+    // 実際に経過した秒数から毎秒レートを換算する（wait の遅れを含める）。
+    // ログ出力中は診断スレッド用のロックを解放する（mutex_ だけを取る）。
+    const auto now = std::chrono::steady_clock::now();
+    double interval_s = std::chrono::duration<double>(now - last_log).count();
+    last_log = now;
+    if (!(interval_s > 0.0)) interval_s = 5.0;
     lock.unlock();
-    LogTrackStats();
+    LogTrackStats(interval_s);
     lock.lock();
   }
 }
@@ -312,27 +435,54 @@ void RemoteAudioRnnoiseEngine::StopDiagnostics() {
   }
 }
 
-void RemoteAudioRnnoiseEngine::LogTrackStats() {
+void RemoteAudioRnnoiseEngine::LogTrackStats(double interval_s) {
   // ロック保持中は文字列を組み立てるだけにして、stderr の詰まりで mutex_ を
   // 長時間握らないようにする（スライダー変更やトラック追加を待たせない）。
   std::string out;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (interval_s <= 0.0) interval_s = 5.0;
+    const auto to_ms = [](size_t samples) {
+      return samples / static_cast<size_t>(kSamplesPerMs);
+    };
+    const auto per_sec = [interval_s](uint64_t value) {
+      return static_cast<uint64_t>(static_cast<double>(value) / interval_s);
+    };
     for (const auto& kv : tracks_) {
       const auto stats = kv.second->GetJitterStats();
+      const auto live = kv.second->TakeLiveStats();
       const size_t target_samples = stats.target_buffered != 0
                                         ? stats.target_buffered
                                         : kv.second->TargetBufferedSamples();
-      const auto to_ms = [](size_t samples) {
-        return samples / static_cast<size_t>(kSamplesPerMs);
-      };
       out += "[RemoteAudioRnnoise] stats track=";
       out += kv.first;
       out += " target=";
       out += std::to_string(to_ms(target_samples));
       out += "ms avail=";
       out += std::to_string(to_ms(stats.available_samples));
-      out += "ms underruns=";
+      out += "ms(min=";
+      out += live.has_avail ? std::to_string(to_ms(live.avail_min)) : "-";
+      out += ",max=";
+      out += live.has_avail ? std::to_string(to_ms(live.avail_max)) : "-";
+      out += ") prod=";
+      out += std::to_string(per_sec(live.pushed_samples));
+      out += "/s cons=";
+      out += std::to_string(per_sec(live.consumed_samples));
+      out += "/s onData=";
+      out += std::to_string(per_sec(live.ondata_calls));
+      out += "/s cb=";
+      if (live.has_cb) {
+        out += std::to_string(live.cb_min);
+        out += "-";
+        out += std::to_string(live.cb_max);
+      } else {
+        out += "-";
+      }
+      out += " maxGap=";
+      out += std::to_string(live.max_gap_ns / 1000000ULL);
+      out += "ms rate=";
+      out += std::to_string(live.last_input_rate);
+      out += " underruns=";
       out += std::to_string(stats.underrun_count);
       out += " hardDrops=";
       out += std::to_string(stats.hard_drop_count);

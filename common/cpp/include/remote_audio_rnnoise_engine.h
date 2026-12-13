@@ -81,7 +81,8 @@ class RemoteAudioRnnoiseEngine {
   // コンストラクタで開始し Shutdown() で停止する。
   void DiagnosticsLoop();
   void StopDiagnostics();
-  void LogTrackStats();
+  // interval_s は前回ログからの経過秒数（毎秒レートの換算に使う）。
+  void LogTrackStats(double interval_s);
 
   // Protects tracks_ and device lifecycle (never held while calling
   // RTCAudioTrack::RemoveSink).

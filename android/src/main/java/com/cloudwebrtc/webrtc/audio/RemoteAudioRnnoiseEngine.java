@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Per-remote-audio-track RNNoise denoiser for Android using the shared Rust
@@ -400,6 +401,42 @@ public final class RemoteAudioRnnoiseEngine {
     return (float) v;
   }
 
+  /** 区間統計用の atomic 最小/最大更新（CAS ループ、ロックなし）。 */
+  private static void updateMin(AtomicInteger target, int value) {
+    int prev = target.get();
+    while (value < prev) {
+      if (target.compareAndSet(prev, value)) {
+        return;
+      }
+      prev = target.get();
+    }
+  }
+
+  private static void updateMax(AtomicInteger target, int value) {
+    int prev = target.get();
+    while (value > prev) {
+      if (target.compareAndSet(prev, value)) {
+        return;
+      }
+      prev = target.get();
+    }
+  }
+
+  private static void updateMax(AtomicLong target, long value) {
+    long prev = target.get();
+    while (value > prev) {
+      if (target.compareAndSet(prev, value)) {
+        return;
+      }
+      prev = target.get();
+    }
+  }
+
+  /** 区間カウンタを経過秒数で割って毎秒値にする（切り捨て）。 */
+  private static long perSecond(long value, double intervalS) {
+    return (long) (value / intervalS);
+  }
+
   private static final class TrackProcessor implements AudioTrackSink {
     final String trackId;
     final org.webrtc.AudioTrack track;
@@ -437,6 +474,23 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicInteger underrunCount = new AtomicInteger(0);
     private final AtomicInteger hardDropCount = new AtomicInteger(0);
     private final AtomicInteger overflowDropCount = new AtomicInteger(0);
+
+    // 区間統計（5 秒ごとの診断ログ用）。producer は WebRTC 音声スレッド、
+    // consumer は playback スレッドが更新し、ログ時にメインスレッドが
+    // getAndSet(0) で読み取りリセットする（min 系は Integer.MAX_VALUE へ戻す）。
+    private final AtomicLong pushedSamples = new AtomicLong(0);
+    private final AtomicLong onDataCalls = new AtomicLong(0);
+    private final AtomicLong maxGapNs = new AtomicLong(0);
+    private final AtomicLong lastOnDataNs = new AtomicLong(0);
+    private final AtomicInteger lastInputRate = new AtomicInteger(0);
+    private final AtomicLong consumedSamples = new AtomicLong(0);
+    private final AtomicLong mixCalls = new AtomicLong(0);
+    private final AtomicInteger cbMin = new AtomicInteger(Integer.MAX_VALUE);
+    private final AtomicInteger cbMax = new AtomicInteger(0);
+    private final AtomicInteger availMin = new AtomicInteger(Integer.MAX_VALUE);
+    private final AtomicInteger availMax = new AtomicInteger(0);
+    /** 前回 logPeriodicStats を実行した時刻。ログのメインスレッドのみが更新する。 */
+    private final AtomicLong lastStatsNs = new AtomicLong(System.nanoTime());
 
     TrackProcessor(
         String trackId,
@@ -515,6 +569,16 @@ public final class RemoteAudioRnnoiseEngine {
       if (dup.remaining() < bytesNeeded) {
         return;
       }
+
+      // 診断: 有効な onData のみを区間集計する（muted/不正データは上で return）。
+      long nowNs = System.nanoTime();
+      long prevNs = lastOnDataNs.getAndSet(nowNs);
+      if (prevNs > 0L && nowNs > prevNs) {
+        updateMax(maxGapNs, nowNs - prevNs);
+      }
+      onDataCalls.incrementAndGet();
+      lastInputRate.set(sampleRate);
+
       int basePos = dup.position();
       if (numberOfChannels == 1) {
         for (int i = 0; i < numberOfFrames; i++) {
@@ -586,7 +650,9 @@ public final class RemoteAudioRnnoiseEngine {
           synchronized (nativeLock) {
             if (nativeHandle != 0L && active.get()) {
               nativeProcessI16(nativeHandle, accum, 0, FRAME_SIZE);
-              writeToRing(accum, FRAME_SIZE);
+              if (writeToRing(accum, FRAME_SIZE)) {
+                pushedSamples.addAndGet(FRAME_SIZE);
+              }
             }
           }
           accumLen = 0;
@@ -603,14 +669,42 @@ public final class RemoteAudioRnnoiseEngine {
       }
     }
 
-    /** 5 秒ごとの診断ログ用。playback スレッドからのみ呼ぶ。 */
+    /** 5 秒ごとの診断ログ用。メインスレッドからのみ呼ぶ。 */
     void logPeriodicStats() {
       if (!active.get()) {
         return;
       }
+      long now = System.nanoTime();
+      long prev = lastStatsNs.getAndSet(now);
+      double intervalS = (now - prev) / 1_000_000_000.0;
+      if (!(intervalS > 0.0)) {
+        intervalS = 5.0;
+      }
+      long pushed = pushedSamples.getAndSet(0);
+      long onData = onDataCalls.getAndSet(0);
+      long maxGap = maxGapNs.getAndSet(0);
+      long consumed = consumedSamples.getAndSet(0);
+      long mixes = mixCalls.getAndSet(0);
+      int cbLo = cbMin.getAndSet(Integer.MAX_VALUE);
+      int cbHi = cbMax.getAndSet(0);
+      int availLo = availMin.getAndSet(Integer.MAX_VALUE);
+      int availHi = availMax.getAndSet(0);
+      int rate = lastInputRate.getAndSet(0);
+
+      String cb = mixes > 0 ? cbLo + "-" + cbHi : "-";
+      String availRange = availLo == Integer.MAX_VALUE
+          ? "min=-,max=-"
+          : "min=" + (availLo / SAMPLES_PER_MS) + ",max=" + (availHi / SAMPLES_PER_MS);
+
       Log.d(TAG, "stats track=" + trackId
           + " target=" + (lastTargetBuffered / SAMPLES_PER_MS) + "ms"
-          + " avail=" + (availableSamples() / SAMPLES_PER_MS) + "ms"
+          + " avail=" + (availableSamples() / SAMPLES_PER_MS) + "ms(" + availRange + ")"
+          + " prod=" + perSecond(pushed, intervalS) + "/s"
+          + " cons=" + perSecond(consumed, intervalS) + "/s"
+          + " onData=" + perSecond(onData, intervalS) + "/s"
+          + " cb=" + cb
+          + " maxGap=" + (maxGap / 1_000_000L) + "ms"
+          + " rate=" + rate
           + " underruns=" + underrunCount.get()
           + " hardDrops=" + hardDropCount.get()
           + " overflowDrops=" + overflowDropCount.get());
@@ -620,19 +714,20 @@ public final class RemoteAudioRnnoiseEngine {
       return writeIdx.get() - readIdx.get();
     }
 
-    private void writeToRing(short[] samples, int count) {
+    private boolean writeToRing(short[] samples, int count) {
       int w = writeIdx.get();
       int r = readIdx.get();
       int used = w - r;
       int freeSpace = used < RING_CAPACITY ? (RING_CAPACITY - used) : 0;
       if (freeSpace < count) {
         overflowDropCount.incrementAndGet();
-        return;
+        return false;
       }
       for (int i = 0; i < count; i++) {
         ring[(w + i) & RING_MASK] = samples[i];
       }
       writeIdx.lazySet(w + count);
+      return true;
     }
 
     private void resetConsumerStateLocked() {
@@ -671,6 +766,18 @@ public final class RemoteAudioRnnoiseEngine {
       if (!active.get() || frameCount <= 0) {
         return;
       }
+      // 診断: デバイスが要求したフレーム数を毎回数える（primed/flush 判定より前）。
+      int availAtStart = writeIdx.get() - readIdx.get();
+      if (availAtStart < 0) {
+        availAtStart = 0;
+      }
+      consumedSamples.addAndGet(frameCount);
+      mixCalls.incrementAndGet();
+      updateMin(cbMin, frameCount);
+      updateMax(cbMax, frameCount);
+      updateMin(availMin, availAtStart);
+      updateMax(availMax, availAtStart);
+
       if (flushRequested.getAndSet(false) || muted) {
         resetConsumerStateLocked();
         return;
