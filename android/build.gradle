@@ -1,3 +1,14 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
+
 group 'com.cloudwebrtc.webrtc'
 version '1.0-SNAPSHOT'
 
@@ -59,25 +70,33 @@ android {
 
     sourceSets {
         main {
-            jniLibs.srcDirs += "${buildDir}/generated/mvRnnoiseJniLibs"
+            jniLibs.srcDirs += layout.buildDirectory.dir("generated/mvRnnoiseJniLibs").get().asFile
         }
     }
 }
 
-def mvRnnoiseRoot = new File(projectDir.parentFile, "common/rust/rnnoise_bridge")
-def mvRnnoiseJniLibsDir = file("${buildDir}/generated/mvRnnoiseJniLibs")
-def mvRnnoiseTargetDir = file("${buildDir}/mv_rnnoise_android_target")
+abstract class BuildMvRnnoiseAndroidTask extends DefaultTask {
+    @Inject
+    abstract ExecOperations getExecOperations()
 
-tasks.register("buildMvRnnoiseAndroid") {
-    onlyIf { mvRnnoiseRoot.exists() && new File(mvRnnoiseRoot, "Cargo.toml").exists() }
-    inputs.files(
-        new File(mvRnnoiseRoot, "Cargo.toml"),
-        new File(mvRnnoiseRoot, "Cargo.lock"),
-        new File(mvRnnoiseRoot, "src/lib.rs")
-    )
-    outputs.dir(mvRnnoiseJniLibsDir)
+    @Internal
+    abstract DirectoryProperty getRnnoiseRoot()
 
-    doLast {
+    @Internal
+    abstract DirectoryProperty getTargetDir()
+
+    @Internal
+    abstract Property<File> getNdkDirectory()
+
+    @OutputDirectory
+    abstract DirectoryProperty getJniLibsDir()
+
+    @TaskAction
+    void build() {
+        def mvRnnoiseRoot = rnnoiseRoot.get().asFile
+        def mvRnnoiseTargetDir = targetDir.get().asFile
+        def mvRnnoiseJniLibsDir = jniLibsDir.get().asFile
+
         def home = System.getProperty("user.home")
         def isWin = System.getProperty("os.name").toLowerCase().contains("win")
         def cargoBin = [
@@ -87,7 +106,7 @@ tasks.register("buildMvRnnoiseAndroid") {
         ].find { it.exists() && it.canExecute() }
         def cargoCmd = cargoBin != null ? cargoBin.absolutePath : "cargo"
 
-        def ndkDir = android.ndkDirectory
+        def ndkDir = ndkDirectory.getOrNull()
         if (ndkDir == null || !ndkDir.exists()) {
             logger.warn("flutter_webrtc: Android NDK not found; skipping mv_rnnoise Android build.")
             return
@@ -104,10 +123,10 @@ tasks.register("buildMvRnnoiseAndroid") {
         def installedTargets = new ByteArrayOutputStream()
         def rustupBin = new File(home, ".cargo/bin/rustup" + (isWin ? ".exe" : ""))
         def rustupCmd = rustupBin.exists() ? rustupBin.absolutePath : "rustup"
-        def rustupResult = exec {
-            ignoreExitValue = true
-            commandLine rustupCmd, "target", "list", "--installed"
-            standardOutput = installedTargets
+        def rustupResult = execOperations.exec { execSpec ->
+            execSpec.ignoreExitValue = true
+            execSpec.commandLine(rustupCmd, "target", "list", "--installed")
+            execSpec.standardOutput = installedTargets
         }
         def installedSet = rustupResult.exitValue == 0
             ? installedTargets.toString("UTF-8").readLines().collect { it.trim() }.toSet()
@@ -119,34 +138,54 @@ tasks.register("buildMvRnnoiseAndroid") {
             [abi: "x86_64",      triple: "x86_64-linux-android",     envKey: "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER",     clang: "x86_64-linux-android21-clang"],
         ]
 
-        abiSpecs.each { spec ->
-            if (!installedSet.isEmpty() && !installedSet.contains(spec.triple)) {
-                logger.lifecycle("flutter_webrtc: Rust target ${spec.triple} not installed; skipping ${spec.abi}.")
+        abiSpecs.each { abiSpec ->
+            if (!installedSet.isEmpty() && !installedSet.contains(abiSpec.triple)) {
+                logger.lifecycle("flutter_webrtc: Rust target ${abiSpec.triple} not installed; skipping ${abiSpec.abi}.")
                 return
             }
-            def linkerFile = new File(binDir, spec.clang + (isWin ? ".cmd" : ""))
+            def linkerFile = new File(binDir, abiSpec.clang + (isWin ? ".cmd" : ""))
             if (!linkerFile.exists()) {
-                logger.warn("flutter_webrtc: NDK linker ${linkerFile} not found; skipping ${spec.abi}.")
+                logger.warn("flutter_webrtc: NDK linker ${linkerFile} not found; skipping ${abiSpec.abi}.")
                 return
             }
-            exec {
-                commandLine cargoCmd, "build", "--release", "--locked",
+            execOperations.exec { execSpec ->
+                execSpec.commandLine(
+                    cargoCmd, "build", "--release", "--locked",
                     "--manifest-path", new File(mvRnnoiseRoot, "Cargo.toml").absolutePath,
                     "--target-dir", mvRnnoiseTargetDir.absolutePath,
-                    "--target", spec.triple
-                environment spec.envKey, linkerFile.absolutePath
+                    "--target", abiSpec.triple
+                )
+                execSpec.environment(abiSpec.envKey, linkerFile.absolutePath)
             }
-            def builtSo = new File(mvRnnoiseTargetDir, "${spec.triple}/release/libmv_rnnoise.so")
+            def builtSo = new File(mvRnnoiseTargetDir, "${abiSpec.triple}/release/libmv_rnnoise.so")
             if (builtSo.exists()) {
-                def outAbiDir = new File(mvRnnoiseJniLibsDir, spec.abi)
+                def outAbiDir = new File(mvRnnoiseJniLibsDir, abiSpec.abi)
                 outAbiDir.mkdirs()
-                copy {
-                    from builtSo
-                    into outAbiDir
-                }
+                Files.copy(
+                    builtSo.toPath(),
+                    new File(outAbiDir, builtSo.name).toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
             }
         }
     }
+}
+
+def mvRnnoiseRoot = new File(projectDir.parentFile, "common/rust/rnnoise_bridge")
+def mvRnnoiseJniLibsDir = layout.buildDirectory.dir("generated/mvRnnoiseJniLibs")
+def mvRnnoiseTargetDir = layout.buildDirectory.dir("mv_rnnoise_android_target")
+
+tasks.register("buildMvRnnoiseAndroid", BuildMvRnnoiseAndroidTask) {
+    onlyIf { mvRnnoiseRoot.exists() && new File(mvRnnoiseRoot, "Cargo.toml").exists() }
+    inputs.files(
+        new File(mvRnnoiseRoot, "Cargo.toml"),
+        new File(mvRnnoiseRoot, "Cargo.lock"),
+        new File(mvRnnoiseRoot, "src/lib.rs")
+    )
+    rnnoiseRoot.set(mvRnnoiseRoot)
+    targetDir.set(mvRnnoiseTargetDir)
+    jniLibsDir.set(mvRnnoiseJniLibsDir)
+    ndkDirectory.set(project.provider { android.ndkDirectory })
 }
 
 tasks.matching { it.name == "preBuild" }.configureEach {
