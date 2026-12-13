@@ -36,6 +36,7 @@ import androidx.annotation.RequiresApi;
 
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager;
 import com.cloudwebrtc.webrtc.audio.AudioUtils;
+import com.cloudwebrtc.webrtc.audio.CaptureAudioRnnoiseProcessor;
 import com.cloudwebrtc.webrtc.audio.LocalAudioTrack;
 import com.cloudwebrtc.webrtc.record.AudioChannel;
 import com.cloudwebrtc.webrtc.record.AudioSamplesInterceptor;
@@ -116,6 +117,8 @@ public class GetUserMediaImpl {
     final AudioSamplesInterceptor inputSamplesInterceptor = new AudioSamplesInterceptor();
     private OutputAudioSamplesInterceptor outputSamplesInterceptor = null;
     JavaAudioDeviceModule audioDeviceModule;
+    CaptureAudioRnnoiseProcessor captureAudioRnnoiseProcessor;
+    boolean bypassVoiceProcessing = false;
     private final SparseArray<MediaRecorderImpl> mediaRecorders = new SparseArray<>();
     private AudioDeviceInfo preferredInput = null;
     private boolean isTorchOn;
@@ -380,18 +383,120 @@ public class GetUserMediaImpl {
         return null;
     }
 
+    @Nullable
+    private Boolean getBooleanConstraint(@Nullable ConstraintsMap map, String key) {
+        if (map == null) {
+            return null;
+        }
+        if (map.hasKey(key)) {
+            ObjectType type = map.getType(key);
+            if (type == ObjectType.Boolean) {
+                return map.getBoolean(key);
+            } else if (type == ObjectType.String) {
+                String v = map.getString(key);
+                if ("true".equalsIgnoreCase(v)) return true;
+                if ("false".equalsIgnoreCase(v)) return false;
+            }
+        }
+        if (map.hasKey("optional") && map.getType("optional") == ObjectType.Array) {
+            ConstraintsArray optional = map.getArray("optional");
+            for (int i = 0, size = optional.size(); i < size; i++) {
+                if (optional.getType(i) == ObjectType.Map) {
+                    ConstraintsMap option = optional.getMap(i);
+                    if (option.hasKey(key)) {
+                        ObjectType type = option.getType(key);
+                        if (type == ObjectType.Boolean) {
+                            return option.getBoolean(key);
+                        } else if (type == ObjectType.String) {
+                            String v = option.getString(key);
+                            if ("true".equalsIgnoreCase(v)) return true;
+                            if ("false".equalsIgnoreCase(v)) return false;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private Double getDoubleConstraint(@Nullable ConstraintsMap map, String key) {
+        if (map == null) {
+            return null;
+        }
+        if (map.hasKey(key)) {
+            ObjectType type = map.getType(key);
+            if (type == ObjectType.Number) {
+                return map.getDouble(key);
+            } else if (type == ObjectType.String) {
+                try {
+                    return Double.parseDouble(map.getString(key));
+                } catch (NumberFormatException ignored) {
+                    // ignore invalid number
+                }
+            }
+        }
+        if (map.hasKey("optional") && map.getType("optional") == ObjectType.Array) {
+            ConstraintsArray optional = map.getArray("optional");
+            for (int i = 0, size = optional.size(); i < size; i++) {
+                if (optional.getType(i) == ObjectType.Map) {
+                    ConstraintsMap option = optional.getMap(i);
+                    if (option.hasKey(key)) {
+                        ObjectType type = option.getType(key);
+                        if (type == ObjectType.Number) {
+                            return option.getDouble(key);
+                        } else if (type == ObjectType.String) {
+                            try {
+                                return Double.parseDouble(option.getString(key));
+                            } catch (NumberFormatException ignored) {
+                                // ignore invalid number
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private ConstraintsMap getUserAudio(ConstraintsMap constraints, MediaStream stream) {
         AudioSwitchManager.instance.start();
         MediaConstraints audioConstraints = new MediaConstraints();
         String deviceId = null;
+        boolean useRnnoise = false;
+        double inputGainDb = 0.0;
+        Boolean requestedNs = null;
         if (constraints.getType("audio") == ObjectType.Boolean) {
             addDefaultAudioConstraints(audioConstraints);
         } else {
-            audioConstraints = MediaConstraintsUtils.parseMediaConstraints(constraints.getMap("audio"));
-            deviceId = getSourceIdConstraint(constraints.getMap("audio"));
+            ConstraintsMap audioMap = constraints.getMap("audio");
+            audioConstraints = MediaConstraintsUtils.parseMediaConstraints(audioMap);
+            deviceId = getSourceIdConstraint(audioMap);
+            Boolean rnnoiseFlag = getBooleanConstraint(audioMap, "rnnoise");
+            if (rnnoiseFlag != null) {
+                useRnnoise = rnnoiseFlag;
+            }
+            Double gainVal = getDoubleConstraint(audioMap, "inputGainDb");
+            if (gainVal != null && !gainVal.isNaN() && !gainVal.isInfinite()) {
+                inputGainDb = gainVal;
+            }
+            requestedNs = getBooleanConstraint(audioMap, "noiseSuppression");
+            if (requestedNs == null) {
+                requestedNs = getBooleanConstraint(audioMap, "googNoiseSuppression");
+            }
         }
 
-        Log.i(TAG, "getUserMedia(audio): " + audioConstraints);
+        if (captureAudioRnnoiseProcessor != null) {
+            captureAudioRnnoiseProcessor.configure(useRnnoise, inputGainDb);
+        }
+        if (audioDeviceModule != null && !bypassVoiceProcessing
+                && JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported()) {
+            boolean enableHwNs = !useRnnoise && (requestedNs == null || requestedNs);
+            audioDeviceModule.setNoiseSuppressorEnabled(enableHwNs);
+        }
+
+        Log.i(TAG, "getUserMedia(audio): " + audioConstraints
+                + " rnnoise=" + useRnnoise + " inputGainDb=" + inputGainDb);
 
         String trackId = stateProvider.getNextTrackUUID();
         PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();

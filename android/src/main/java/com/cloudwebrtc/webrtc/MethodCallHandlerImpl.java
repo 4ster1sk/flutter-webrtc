@@ -27,6 +27,7 @@ import com.cloudwebrtc.webrtc.audio.AudioDeviceKind;
 import com.cloudwebrtc.webrtc.audio.AudioProcessingController;
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager;
 import com.cloudwebrtc.webrtc.audio.AudioUtils;
+import com.cloudwebrtc.webrtc.audio.CaptureAudioRnnoiseProcessor;
 import com.cloudwebrtc.webrtc.audio.RemoteAudioRnnoiseEngine;
 import com.cloudwebrtc.webrtc.audio.LocalAudioTrack;
 import com.cloudwebrtc.webrtc.audio.PlaybackSamplesReadyCallbackAdapter;
@@ -146,6 +147,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   private CustomVideoDecoderFactory videoDecoderFactory;
 
   public AudioProcessingController audioProcessingController;
+  @Nullable
+  private CaptureAudioRnnoiseProcessor captureAudioRnnoiseProcessor;
 
   // WARP (WebRTC Abridged Roundtrip Protocol, draft-uberti-tsvwg-warp) is opted
   // into through the `enableWARP` initialize() option. The part of it that
@@ -194,6 +197,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   void dispose() {
     RemoteAudioRnnoiseEngine.getInstance().shutdown();
+    if (captureAudioRnnoiseProcessor != null) {
+      captureAudioRnnoiseProcessor.dispose();
+      captureAudioRnnoiseProcessor = null;
+    }
     for (int i = 0; i < renders.size(); i++) {
       FlutterRTCVideoRenderer renderer = renders.valueAt(i);
       if (renderer != null) {
@@ -380,6 +387,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
 
     getUserMediaImpl.audioDeviceModule = (JavaAudioDeviceModule) audioDeviceModule;
+    getUserMediaImpl.bypassVoiceProcessing = bypassVoiceProcessing;
 
     final Options options = new Options();
     options.networkIgnoreMask = networkIgnoreMask;
@@ -403,6 +411,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     videoEncoderFactory.setForceSWCodecList(forceSWCodecList);
 
     audioProcessingController = new AudioProcessingController();
+    captureAudioRnnoiseProcessor = new CaptureAudioRnnoiseProcessor(audioProcessingController);
+    audioProcessingController.capturePostProcessing.addProcessor(captureAudioRnnoiseProcessor);
+    captureAudioRnnoiseProcessor.deactivate();
+    getUserMediaImpl.captureAudioRnnoiseProcessor = captureAudioRnnoiseProcessor;
 
     factoryBuilder.setAudioProcessingFactory(audioProcessingController.externalAudioProcessingFactory);
 
@@ -892,6 +904,18 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         boolean ok = mediaStreamTrackSetRemoteNoiseSuppression(
             trackId, enabled, volume, peerConnectionId);
         result.success(ok);
+        break;
+      }
+      case "setMicInputGain": {
+        Number gainNum = call.argument("gainDb");
+        if (gainNum == null) {
+          result.error("Bad Arguments", "setMicInputGain() No gainDb provided", null);
+          break;
+        }
+        if (captureAudioRnnoiseProcessor != null) {
+          captureAudioRnnoiseProcessor.setInputGainDb(gainNum.doubleValue());
+        }
+        result.success(null);
         break;
       }
       case "selectAudioOutput": {
@@ -1911,6 +1935,28 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     synchronized (localTracks) {
       localTracks.remove(trackId);
     }
+    if (track instanceof LocalAudioTrack) {
+      deactivateCaptureRnnoiseIfNoLocalAudioTracks();
+    }
+  }
+
+  private void deactivateCaptureRnnoiseIfNoLocalAudioTracks() {
+    CaptureAudioRnnoiseProcessor processor = this.captureAudioRnnoiseProcessor;
+    if (processor == null) {
+      return;
+    }
+    boolean hasAudioTrack = false;
+    synchronized (localTracks) {
+      for (LocalTrack t : localTracks.values()) {
+        if (t instanceof LocalAudioTrack) {
+          hasAudioTrack = true;
+          break;
+        }
+      }
+    }
+    if (!hasAudioTrack) {
+      processor.deactivate();
+    }
   }
 
   public void mediaStreamTrackSetEnabled(final String id, final boolean enabled, String peerConnectionId) {
@@ -2028,6 +2074,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
     if (track.kind().equals("audio")) {
       stream.removeTrack((AudioTrack) track.track);
+      deactivateCaptureRnnoiseIfNoLocalAudioTracks();
     } else if (track.kind().equals("video")) {
       stream.removeTrack((VideoTrack) track.track);
       getUserMediaImpl.removeVideoCapturer(_trackId);
@@ -2339,6 +2386,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       }
     }
     List<AudioTrack> audioTracks = stream.audioTracks;
+    boolean removedAudio = false;
     for (AudioTrack track : audioTracks) {
       try {
         String trackId = track.id();
@@ -2346,9 +2394,13 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
           localTracks.remove(trackId);
         }
         stream.removeTrack(track);
+        removedAudio = true;
       } catch (IllegalStateException e) {
         Log.d(TAG, "streamDispose(): audio track already disposed, skipping");
       }
+    }
+    if (removedAudio) {
+      deactivateCaptureRnnoiseIfNoLocalAudioTracks();
     }
   }
 
