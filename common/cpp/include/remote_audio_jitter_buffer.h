@@ -22,8 +22,10 @@ class RemoteAudioJitterBuffer {
   // 実効値は max(設定値, 観測コールバック長 + 30ms, producer バースト長 + 30ms)
   // のため、20ms を設定しても実効値が 20ms を下回ることはない。
   static constexpr size_t kMaxAdaptiveTarget = kFrameSize * 40;  // 400ms
-  // NotifyProducerGap 1 回あたりの減衰量（48 samples = 1ms）。
-  static constexpr size_t kProducerGapDecay = kFrameSize / 10;
+  // NotifyProducerGap 1 回あたりの減衰量（12 samples = 0.25ms）。
+  // 10ms ごとの OnData で 1 秒あたり 25ms 減衰し、最大 400ms バースト内の
+  // 連続 0ms 通知（39 回）でも減衰は 9.75ms に収まり 30ms マージンを保てる。
+  static constexpr size_t kProducerGapDecay = kFrameSize / 40;
   static constexpr size_t kMinTargetBufferedSamples = kFrameSize * 2;   // 20ms
   static constexpr size_t kMaxTargetBufferedSamples = kFrameSize * 20;  // 200ms
   static constexpr size_t kDefaultTargetBufferedSamples =
@@ -46,7 +48,7 @@ class RemoteAudioJitterBuffer {
     size_t available_samples = 0;
     // 直近の MixInto で使われた実効目標バッファ長（samples）。
     size_t target_buffered = 0;
-    // 実効目標バッファ長（producer バースト追従を含む）。ログ用。
+    // 直近の適応分（producer バースト追従のみ）の値（samples）。ログ用。
     size_t adaptive_target = 0;
   };
 
@@ -166,18 +168,25 @@ class RemoteAudioJitterBuffer {
     const size_t w = write_idx_.load(std::memory_order_acquire);
     size_t avail = w - r;
 
+    bool just_primed = false;
     if (!primed_) {
       if (avail < target_buffered) {
         return;
       }
       primed_ = true;
+      just_primed = true;
       read_frac_ = 0.0;
       fade_in_remaining_ = kFadeSamples;
       xfade_remaining_ = 0;
       xfade_total_ = 0;
+      // 初回バーストは gap 未観測（observed_gap==0）のまま届くため、
+      // 120ms 超の初回バーストを直後に hard drop しないよう初回在庫を反映する。
+      if (observed_gap == 0 && avail > hard_drop_threshold) {
+        NotifyProducerGap(avail);
+      }
     }
 
-    if (avail > hard_drop_threshold) {
+    if (!just_primed && avail > hard_drop_threshold) {
       const size_t new_r = w - target_buffered;
       const size_t xfade_len = (std::min)(kFadeSamples, avail);
       for (size_t i = 0; i < xfade_len; ++i) {

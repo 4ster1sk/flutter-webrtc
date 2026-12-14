@@ -40,8 +40,8 @@ public final class RemoteAudioRnnoiseEngine {
   private static final int MAX_OBSERVED_BURST = FRAME_SIZE * 8; // 80ms
   /** producer バースト追従による実効 target の上限（400ms）。 */
   private static final int MAX_ADAPTIVE_TARGET = FRAME_SIZE * 40;
-  /** notifyProducerGap 1 回あたりの減衰量（48 samples = 1ms）。 */
-  private static final int PRODUCER_GAP_DECAY = FRAME_SIZE / 10;
+  /** notifyProducerGap 1 回あたりの減衰量（12 samples = 0.25ms）。 */
+  private static final int PRODUCER_GAP_DECAY = FRAME_SIZE / 40;
   private static final int DEADBAND_LOW_MARGIN = FRAME_SIZE; // 10ms
   private static final int DEADBAND_HIGH_MARGIN = FRAME_SIZE * 2; // 20ms
   private static final int HARD_DROP_MIN_THRESHOLD = FRAME_SIZE * 12; // 120ms
@@ -111,19 +111,26 @@ public final class RemoteAudioRnnoiseEngine {
    */
   public boolean setJitterBufferMs(int ms) {
     int clamped = clampJitterBufferMs(ms);
+    int prev = jitterBufferMs;
     jitterBufferMs = clamped;
-    Log.d(TAG, "jitter buffer target = " + clamped + "ms");
+    if (prev != clamped) {
+      Log.d(TAG, "jitter buffer target = " + clamped + "ms");
+    }
     return NATIVE_LOADED;
   }
 
-  public static int clampJitterBufferMs(int ms) {
+  public static int clampJitterBufferMs(long ms) {
     if (ms < MIN_JITTER_BUFFER_MS) {
       return MIN_JITTER_BUFFER_MS;
     }
     if (ms > MAX_JITTER_BUFFER_MS) {
       return MAX_JITTER_BUFFER_MS;
     }
-    return ms;
+    return (int) ms;
+  }
+
+  public static int clampJitterBufferMs(int ms) {
+    return clampJitterBufferMs((long) ms);
   }
 
   public boolean setTrackNoiseSuppression(
@@ -477,7 +484,7 @@ public final class RemoteAudioRnnoiseEngine {
     /** 直近の適応分（producer バースト追従のみ）の値（samples）。診断ログ用。 */
     private volatile int lastAdaptiveTarget = 0;
     /** 無音（アンダーラン）区間の継続中フラグ。立ち上がりだけを数える。 */
-    private volatile boolean starving = false;
+    private final AtomicBoolean starving = new AtomicBoolean(false);
     /** 直近の mixInto で使った実効 target（samples）。診断ログ用。 */
     private volatile int lastTargetBuffered =
         DEFAULT_JITTER_BUFFER_MS * SAMPLES_PER_MS;
@@ -540,7 +547,7 @@ public final class RemoteAudioRnnoiseEngine {
       // 観測値をリセットする。
       observedProducerGap.set(0);
       lastOnDataNs.set(0);
-      starving = false;
+      starving.set(false);
     }
 
     void deactivate() {
@@ -782,7 +789,7 @@ public final class RemoteAudioRnnoiseEngine {
       fadeInRemaining = 0;
       xfadeRemaining = 0;
       xfadeTotal = 0;
-      starving = false;
+      starving.set(false);
     }
 
     private float applyTransitions(
@@ -851,18 +858,25 @@ public final class RemoteAudioRnnoiseEngine {
       int w = writeIdx.get();
       int avail = w - r;
 
+      boolean justPrimed = false;
       if (!primed) {
         if (avail < targetBuffered) {
           return;
         }
         primed = true;
+        justPrimed = true;
         readFrac = 0.0;
         fadeInRemaining = FADE_SAMPLES;
         xfadeRemaining = 0;
         xfadeTotal = 0;
+        // 初回バーストは gap 未観測（observedGap==0）のまま届くため、
+        // 120ms 超の初回バーストを直後に hard drop しないよう初回在庫を反映する。
+        if (observedGap == 0 && avail > hardDropThreshold) {
+          notifyProducerGap(avail);
+        }
       }
 
-      if (avail > hardDropThreshold) {
+      if (!justPrimed && avail > hardDropThreshold) {
         int newR = w - targetBuffered;
         int xfadeLen = Math.min(FADE_SAMPLES, avail);
         for (int i = 0; i < xfadeLen; i++) {
@@ -881,8 +895,7 @@ public final class RemoteAudioRnnoiseEngine {
         readFrac = 0.0;
         fadeInRemaining = FADE_SAMPLES;
         // 無音区間の立ち上がりだけを 1 回として数える。
-        if (!starving) {
-          starving = true;
+        if (starving.compareAndSet(false, true)) {
           underrunCount.incrementAndGet();
         }
         return;
@@ -926,12 +939,11 @@ public final class RemoteAudioRnnoiseEngine {
         if (underrun) {
           // 再プリロールはしない。次のデータでフェードインして即復帰する。
           fadeInRemaining = FADE_SAMPLES;
-          if (!starving) {
-            starving = true;
+          if (starving.compareAndSet(false, true)) {
             underrunCount.incrementAndGet();
           }
         } else {
-          starving = false;
+          starving.set(false);
         }
         return;
       }
@@ -979,12 +991,11 @@ public final class RemoteAudioRnnoiseEngine {
         // 再プリロールはしない。次のデータでフェードインして即復帰する。
         readFrac = 0.0;
         fadeInRemaining = FADE_SAMPLES;
-        if (!starving) {
-          starving = true;
+        if (starving.compareAndSet(false, true)) {
           underrunCount.incrementAndGet();
         }
       } else {
-        starving = false;
+        starving.set(false);
       }
     }
   }

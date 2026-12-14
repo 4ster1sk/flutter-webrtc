@@ -916,7 +916,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
               "Bad Arguments", "setRemoteAudioJitterBufferMs() No ms provided", null);
           break;
         }
-        int clamped = RemoteAudioRnnoiseEngine.clampJitterBufferMs(msNum.intValue());
+        int clamped = RemoteAudioRnnoiseEngine.clampJitterBufferMs(msNum.longValue());
         RemoteAudioRnnoiseEngine.getInstance().setJitterBufferMs(clamped);
         result.success(clamped);
         break;

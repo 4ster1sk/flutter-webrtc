@@ -651,12 +651,13 @@ void FlutterWebRTC::HandleMethodCall(
                     "setRemoteAudioJitterBufferMs() No ms provided");
       return;
     }
-    int ms = static_cast<int>(findLongInt(params, "ms"));
-    if (ms < 20) {
-      ms = 20;
-    } else if (ms > 200) {
-      ms = 200;
+    int64_t raw_ms = findLongInt(params, "ms");
+    if (raw_ms < 20) {
+      raw_ms = 20;
+    } else if (raw_ms > 200) {
+      raw_ms = 200;
     }
+    const int ms = static_cast<int>(raw_ms);
 
     if (remote_audio_rnnoise()) {
       remote_audio_rnnoise()->SetJitterBufferMs(ms);
