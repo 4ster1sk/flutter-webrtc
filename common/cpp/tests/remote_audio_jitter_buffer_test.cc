@@ -88,8 +88,9 @@ void TestVariableCallbackSizes() {
   }
 
   const auto stats = jb.GetStats();
-  // At most 1 initial re-prime when jumping from 480 -> 1920, never repeated underruns.
-  assert(stats.underrun_count <= 1);
+  // アンダーランしても再プリロールしないため、コールバック長の変動で
+  // 無音区間が発生しない。
+  assert(stats.underrun_count == 0);
   assert(stats.hard_drop_count == 0);
   assert(stats.overflow_drop_count == 0);
   assert(stats.max_frame_count == 1920);
@@ -245,7 +246,8 @@ void RunProducerStopTest(size_t target_samples,
 
   const auto stats = jb.GetStats();
   if (expect_underrun) {
-    assert(stats.underrun_count > 0);
+    // アンダーランは「無音区間の立ち上がり」だけを数えるので 1 回になる。
+    assert(stats.underrun_count == 1);
   } else {
     assert(stats.underrun_count == 0);
     assert(stats.available_samples > 0);
@@ -309,6 +311,269 @@ void TestTargetChangeWhilePrimed() {
   std::cout << "[PASS] TestTargetChangeWhilePrimed\n";
 }
 
+// producer の到着間隔（バースト長）に実効 target が追従すること。
+void TestAdaptiveTargetFollowsProducerBursts() {
+  RemoteAudioJitterBuffer jb;
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+
+  // 120ms バースト（12 フレーム = 5760 samples）を通知すると、
+  // 実効 target は 5760 + 1440 (30ms) = 7200 (150ms) になる。
+  jb.NotifyProducerGap(5760);
+  for (int i = 0; i < 12; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  auto stats = jb.GetStats();
+  assert(stats.target_buffered == 7200);
+  assert(stats.adaptive_target == 7200);
+  assert(stats.underrun_count == 0);
+
+  // 150ms まで貯めてプライムする（12 + 3 フレーム）。
+  for (int i = 0; i < 3; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  stats = jb.GetStats();
+  assert(stats.target_buffered == 7200);
+
+  // 120ms バーストを 3 サイクル流す。各サイクルは「前のバーストを 120ms かけて
+  // 消費し、境界で次の 12 フレームをまとめて受け取る」形。
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    for (int i = 0; i < 12; ++i) {
+      std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+      jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+    }
+    for (int i = 0; i < 12; ++i) {
+      FillSine(in_frame, phase);
+      assert(jb.Push(in_frame.data(), in_frame.size()));
+    }
+  }
+  stats = jb.GetStats();
+  assert(stats.underrun_count == 0);
+  assert(stats.hard_drop_count == 0);
+  assert(stats.target_buffered == 7200);
+  std::cout << "[PASS] TestAdaptiveTargetFollowsProducerBursts (target="
+            << stats.target_buffered << ", avail=" << stats.available_samples
+            << ")\n";
+
+  // 到着間隔が 480 (10ms) に戻ると、通知 1 回あたり 48 samples ずつ減衰し、
+  // 設定下限 1920 (40ms) まで戻ること。
+  // (7200 - 1920) / 48 = 110 回で下限に達する。
+  size_t last = stats.target_buffered;
+  for (int i = 0; i < 130; ++i) {
+    jb.NotifyProducerGap(480);
+    std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+    jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+    const size_t target = jb.GetStats().target_buffered;
+    assert(target <= last);
+    last = target;
+  }
+  assert(last == RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  std::cout << "[PASS] TestAdaptiveTargetFollowsProducerBursts decayed target="
+            << last << "\n";
+}
+
+// アンダーランしても再プリロールせず、次のデータで即復帰すること。
+void TestUnderrunDoesNotDeprime() {
+  RemoteAudioJitterBuffer jb;
+  jb.SetTargetBuffered(RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480, 0.0f);
+  uint64_t phase = 0;
+
+  for (int i = 0; i < 5; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  // producer を 150ms 止める。無音区間の立ち上がりだけを数えるので 1 回。
+  for (int i = 0; i < 15; ++i) {
+    std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+    jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  }
+  assert(jb.GetStats().underrun_count == 1);
+
+  // 2 フレーム (20ms) だけ戻せば、target (40ms) まで待たずに出力が再開する。
+  for (int i = 0; i < 2; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  double energy = 0.0;
+  for (float v : out_frame) energy += v * v;
+  assert(energy > 1e-3);
+  const auto stats = jb.GetStats();
+  assert(stats.available_samples <
+         RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  std::cout << "[PASS] TestUnderrunDoesNotDeprime (underruns="
+            << stats.underrun_count << ", avail=" << stats.available_samples
+            << ")\n";
+}
+
+// adaptive_target は「適応分のみ」、target_buffered は設定値との max を表すこと。
+void TestAdaptiveTargetIsAdaptivePortion() {
+  RemoteAudioJitterBuffer jb;
+  jb.SetTargetBuffered(480 * 20);  // 200ms の下限
+  jb.NotifyProducerGap(5760);     // 120ms バースト
+
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+  for (int i = 0; i < 25; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  const auto stats = jb.GetStats();
+  assert(stats.adaptive_target == 5760 + 1440);   // 適応分のみ
+  assert(stats.target_buffered == 480 * 20);      // 設定下限の方が大きい
+  std::cout << "[PASS] TestAdaptiveTargetIsAdaptivePortion (adaptive="
+            << stats.adaptive_target << ", target=" << stats.target_buffered
+            << ")\n";
+}
+
+// NotifyProducerGap の保存値が上限（400ms）で clamp されること。
+void TestAdaptiveTargetClamp() {
+  RemoteAudioJitterBuffer jb;
+  jb.NotifyProducerGap(RemoteAudioJitterBuffer::kMaxAdaptiveTarget * 2);
+
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+  for (int i = 0; i < 45; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+
+  const auto stats = jb.GetStats();
+  assert(stats.adaptive_target == RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+  assert(stats.target_buffered <= RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+  std::cout << "[PASS] TestAdaptiveTargetClamp (adaptive="
+            << stats.adaptive_target << ", target=" << stats.target_buffered
+            << ")\n";
+}
+
+// NotifyProducerGap(0) でも減衰し、バーストが続く間はバースト長に張り付くこと。
+void TestAdaptiveTargetDecayOnZero() {
+  RemoteAudioJitterBuffer jb;
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+
+  jb.NotifyProducerGap(RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+  for (int i = 0; i < 45; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  assert(jb.GetStats().target_buffered ==
+         RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+
+  // 0 通知を 1ms 刻み相当で 500 回（=500ms 分の減衰機会）。
+  for (int i = 0; i < 500; ++i) {
+    jb.NotifyProducerGap(0);
+    std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+    jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  }
+  auto stats = jb.GetStats();
+  assert(stats.target_buffered ==
+         RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  assert(stats.adaptive_target == 1440);  // 0 + 30ms の余裕のみ
+
+  // 10ms ごとに 0 通知、120ms ごとに 5760 通知が続く場合は 150ms に張り付く。
+  for (int cycle = 0; cycle < 10; ++cycle) {
+    for (int i = 0; i < 11; ++i) {
+      jb.NotifyProducerGap(0);
+    }
+    jb.NotifyProducerGap(5760);
+    std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+    jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+    stats = jb.GetStats();
+    assert(stats.adaptive_target == 7200);
+    assert(stats.target_buffered == 7200);
+  }
+  std::cout << "[PASS] TestAdaptiveTargetDecayOnZero (decayed then pinned)\n";
+}
+
+// ResetProducerGap() で適応値が捨てられ、設定下限に戻ること（ミュート解除相当）。
+void TestResetProducerGap() {
+  RemoteAudioJitterBuffer jb;
+  jb.NotifyProducerGap(RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+
+  std::vector<int16_t> in_frame(480);
+  std::vector<float> out_frame(480);
+  uint64_t phase = 0;
+  for (int i = 0; i < 45; ++i) {
+    FillSine(in_frame, phase);
+    assert(jb.Push(in_frame.data(), in_frame.size()));
+  }
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  assert(jb.GetStats().target_buffered ==
+         RemoteAudioJitterBuffer::kMaxAdaptiveTarget);
+
+  jb.ResetProducerGap();
+  std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+  jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+  const auto stats = jb.GetStats();
+  assert(stats.target_buffered ==
+         RemoteAudioJitterBuffer::kDefaultTargetBufferedSamples);
+  assert(stats.adaptive_target == 1440);  // 0 + 30ms
+  std::cout << "[PASS] TestResetProducerGap (target=" << stats.target_buffered
+            << ", adaptive=" << stats.adaptive_target << ")\n";
+}
+
+// producer が B ms ごとに B ms 分をまとめて送る定常バーストで、アンダーランも
+// ハードドロップも起きないこと。
+void RunSteadyProducerBurstTest(int burst_ms, const char* label) {
+  RemoteAudioJitterBuffer jb;
+  std::vector<float> out_frame(480);
+  const size_t burst_samples =
+      static_cast<size_t>(burst_ms) * 48;  // B ms 分の samples
+  std::vector<int16_t> burst_buf(burst_samples);
+  uint64_t phase = 0;
+
+  const double burst_s = static_cast<double>(burst_ms) / 1000.0;
+  const double cons_step = 480.0 / kSampleRate;
+
+  double prod_time = 0.0;
+  double cons_time = 0.0;
+  while (cons_time < 60.0) {
+    if (prod_time <= cons_time) {
+      FillSine(burst_buf, phase);
+      assert(jb.Push(burst_buf.data(), burst_buf.size()));
+      jb.NotifyProducerGap(burst_samples);
+      prod_time += burst_s;
+    } else {
+      std::fill(out_frame.begin(), out_frame.end(), 0.0f);
+      jb.MixInto(out_frame.data(), out_frame.size(), 1.0f);
+      cons_time += cons_step;
+    }
+  }
+
+  const auto stats = jb.GetStats();
+  assert(stats.underrun_count == 0);
+  assert(stats.hard_drop_count == 0);
+  assert(stats.overflow_drop_count == 0);
+  std::cout << "[PASS] RunSteadyProducerBurstTest(" << label
+            << ") target=" << stats.target_buffered
+            << " avail=" << stats.available_samples << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +592,15 @@ int main() {
                       true, "Test40msTargetUnderrunsOn150msProducerStop");
   TestTargetBufferedClamp();
   TestTargetChangeWhilePrimed();
+  TestAdaptiveTargetFollowsProducerBursts();
+  TestUnderrunDoesNotDeprime();
+  TestAdaptiveTargetIsAdaptivePortion();
+  TestAdaptiveTargetClamp();
+  TestAdaptiveTargetDecayOnZero();
+  TestResetProducerGap();
+  RunSteadyProducerBurstTest(120, "120ms bursts");
+  RunSteadyProducerBurstTest(160, "160ms bursts");
+  RunSteadyProducerBurstTest(227, "227ms bursts");
   std::cout << "All RemoteAudioJitterBuffer tests passed.\n";
   return 0;
 }

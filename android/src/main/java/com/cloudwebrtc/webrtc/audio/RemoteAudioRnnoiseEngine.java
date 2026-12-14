@@ -31,13 +31,17 @@ public final class RemoteAudioRnnoiseEngine {
   private static final String TAG = "RemoteAudioRnnoise";
   private static final int SAMPLE_RATE = 48000;
   private static final int FRAME_SIZE = 480; // 10ms @ 48kHz
-  private static final int RING_CAPACITY = 16384; // ~341ms (power of 2)
+  private static final int RING_CAPACITY = 65536; // ~1365ms (power of 2)
   private static final int RING_MASK = RING_CAPACITY - 1;
   private static final int SAMPLES_PER_MS = SAMPLE_RATE / 1000; // 48
   private static final int MIN_JITTER_BUFFER_MS = 20;
   private static final int MAX_JITTER_BUFFER_MS = 200;
   private static final int DEFAULT_JITTER_BUFFER_MS = 40;
   private static final int MAX_OBSERVED_BURST = FRAME_SIZE * 8; // 80ms
+  /** producer バースト追従による実効 target の上限（400ms）。 */
+  private static final int MAX_ADAPTIVE_TARGET = FRAME_SIZE * 40;
+  /** notifyProducerGap 1 回あたりの減衰量（48 samples = 1ms）。 */
+  private static final int PRODUCER_GAP_DECAY = FRAME_SIZE / 10;
   private static final int DEADBAND_LOW_MARGIN = FRAME_SIZE; // 10ms
   private static final int DEADBAND_HIGH_MARGIN = FRAME_SIZE * 2; // 20ms
   private static final int HARD_DROP_MIN_THRESHOLD = FRAME_SIZE * 12; // 120ms
@@ -98,8 +102,10 @@ public final class RemoteAudioRnnoiseEngine {
 
   /**
    * Sets the remote playback jitter buffer target (ms). The value is a lower
-   * bound: the effective target is max(ms, observedCallbackMs + 30). Takes
-   * effect for every active track from its next playback callback.
+   * bound: the effective target is
+   * max(ms, observedCallbackMs + 30, producerBurstMs + 30) and follows the
+   * remote sender's burst size up to 400ms. Takes effect for every active
+   * track from its next playback callback.
    *
    * @return true if the native engine is loaded (the value is kept regardless).
    */
@@ -463,6 +469,15 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicInteger writeIdx = new AtomicInteger(0);
     private boolean primed = false;
     private int observedMaxBurst = FRAME_SIZE;
+    /**
+     * 観測した producer の到着間隔（samples）。producer（WebRTC 音声スレッド）
+     * が更新し、consumer（playback スレッド）が読む。即時上昇・緩やか減衰。
+     */
+    private final AtomicInteger observedProducerGap = new AtomicInteger(0);
+    /** 直近の適応分（producer バースト追従のみ）の値（samples）。診断ログ用。 */
+    private volatile int lastAdaptiveTarget = 0;
+    /** 無音（アンダーラン）区間の継続中フラグ。立ち上がりだけを数える。 */
+    private volatile boolean starving = false;
     /** 直近の mixInto で使った実効 target（samples）。診断ログ用。 */
     private volatile int lastTargetBuffered =
         DEFAULT_JITTER_BUFFER_MS * SAMPLES_PER_MS;
@@ -484,7 +499,6 @@ public final class RemoteAudioRnnoiseEngine {
     private final AtomicLong lastOnDataNs = new AtomicLong(0);
     private final AtomicInteger lastInputRate = new AtomicInteger(0);
     private final AtomicLong consumedSamples = new AtomicLong(0);
-    private final AtomicLong mixCalls = new AtomicLong(0);
     private final AtomicInteger cbMin = new AtomicInteger(Integer.MAX_VALUE);
     private final AtomicInteger cbMax = new AtomicInteger(0);
     private final AtomicInteger availMin = new AtomicInteger(Integer.MAX_VALUE);
@@ -522,6 +536,11 @@ public final class RemoteAudioRnnoiseEngine {
       if (m) {
         flushRequested.set(true);
       }
+      // ミュート解除直後の巨大な gap で target が跳ねないよう、到着間隔の
+      // 観測値をリセットする。
+      observedProducerGap.set(0);
+      lastOnDataNs.set(0);
+      starving = false;
     }
 
     void deactivate() {
@@ -534,6 +553,24 @@ public final class RemoteAudioRnnoiseEngine {
           nativeDestroy(nativeHandle);
           nativeHandle = 0L;
         }
+      }
+    }
+
+    /**
+     * producer の到着間隔（samples）を通知する。即時に上がり、呼び出し 1 回あたり
+     * 1ms ずつ緩やかに減衰する。samples は上限（400ms）に clamp し、0 のときも
+     * 減衰だけ進める。producer / consumer どちらから呼んでも安全。
+     */
+    private void notifyProducerGap(int samples) {
+      int clamped = Math.min(Math.max(0, samples), MAX_ADAPTIVE_TARGET);
+      int cur = observedProducerGap.get();
+      while (true) {
+        int decayed = Math.max(0, cur - PRODUCER_GAP_DECAY);
+        int next = Math.max(decayed, clamped);
+        if (observedProducerGap.compareAndSet(cur, next)) {
+          return;
+        }
+        cur = observedProducerGap.get();
       }
     }
 
@@ -557,6 +594,8 @@ public final class RemoteAudioRnnoiseEngine {
       }
       if (muted) {
         accumLen = 0;
+        // ミュート期間を maxGap に含めない（解除直後に巨大な gap を出さない）。
+        lastOnDataNs.set(System.nanoTime());
         return;
       }
 
@@ -575,6 +614,9 @@ public final class RemoteAudioRnnoiseEngine {
       long prevNs = lastOnDataNs.getAndSet(nowNs);
       if (prevNs > 0L && nowNs > prevNs) {
         updateMax(maxGapNs, nowNs - prevNs);
+        // producer の到着間隔（バースト長）を目標バッファ長へ反映する。
+        long gapSamples = (nowNs - prevNs) * (long) SAMPLE_RATE / 1_000_000_000L;
+        notifyProducerGap((int) Math.min(gapSamples, Integer.MAX_VALUE));
       }
       onDataCalls.incrementAndGet();
       lastInputRate.set(sampleRate);
@@ -677,28 +719,31 @@ public final class RemoteAudioRnnoiseEngine {
       long now = System.nanoTime();
       long prev = lastStatsNs.getAndSet(now);
       double intervalS = (now - prev) / 1_000_000_000.0;
-      if (!(intervalS > 0.0)) {
+      if (intervalS < 0.05) {
+        // メインスレッド詰まりで post が連続実行された場合の過小 interval を防ぐ
+        // （初回の 0.1〜0.9 秒窓はそのまま活かす）。
         intervalS = 5.0;
       }
       long pushed = pushedSamples.getAndSet(0);
       long onData = onDataCalls.getAndSet(0);
       long maxGap = maxGapNs.getAndSet(0);
       long consumed = consumedSamples.getAndSet(0);
-      long mixes = mixCalls.getAndSet(0);
       int cbLo = cbMin.getAndSet(Integer.MAX_VALUE);
       int cbHi = cbMax.getAndSet(0);
       int availLo = availMin.getAndSet(Integer.MAX_VALUE);
       int availHi = availMax.getAndSet(0);
       int rate = lastInputRate.getAndSet(0);
 
-      String cb = mixes > 0 ? cbLo + "-" + cbHi : "-";
+      String cb = cbLo != Integer.MAX_VALUE ? cbLo + "-" + cbHi : "-";
       String availRange = availLo == Integer.MAX_VALUE
           ? "min=-,max=-"
           : "min=" + (availLo / SAMPLES_PER_MS) + ",max=" + (availHi / SAMPLES_PER_MS);
 
       Log.d(TAG, "stats track=" + trackId
           + " target=" + (lastTargetBuffered / SAMPLES_PER_MS) + "ms"
+          + " adaptive=" + (lastAdaptiveTarget / SAMPLES_PER_MS) + "ms"
           + " avail=" + (availableSamples() / SAMPLES_PER_MS) + "ms(" + availRange + ")"
+          + " muted=" + (muted ? "1" : "0")
           + " prod=" + perSecond(pushed, intervalS) + "/s"
           + " cons=" + perSecond(consumed, intervalS) + "/s"
           + " onData=" + perSecond(onData, intervalS) + "/s"
@@ -737,6 +782,7 @@ public final class RemoteAudioRnnoiseEngine {
       fadeInRemaining = 0;
       xfadeRemaining = 0;
       xfadeTotal = 0;
+      starving = false;
     }
 
     private float applyTransitions(
@@ -772,7 +818,6 @@ public final class RemoteAudioRnnoiseEngine {
         availAtStart = 0;
       }
       consumedSamples.addAndGet(frameCount);
-      mixCalls.incrementAndGet();
       updateMin(cbMin, frameCount);
       updateMax(cbMax, frameCount);
       updateMin(availMin, availAtStart);
@@ -788,11 +833,19 @@ public final class RemoteAudioRnnoiseEngine {
         observedMaxBurst = Math.min(effectiveBurst, MAX_OBSERVED_BURST);
       }
 
+      int observedGap = observedProducerGap.get();
+      int adaptive = Math.min(observedGap + FRAME_SIZE * 3, MAX_ADAPTIVE_TARGET);
       int targetBuffered =
-          Math.max(jitterBufferMs * SAMPLES_PER_MS, observedMaxBurst + FRAME_SIZE * 3);
+          Math.max(
+              Math.max(jitterBufferMs * SAMPLES_PER_MS, observedMaxBurst + FRAME_SIZE * 3),
+              adaptive);
       lastTargetBuffered = targetBuffered;
+      lastAdaptiveTarget = adaptive;
+      // producer のバースト振幅が 80ms を超える場合は、その分だけハードドロップの
+      // 余裕を広げる（定常バーストで hard drop が再発しないように）。
+      int burstHeadroom = Math.max(HARD_DROP_EXTRA_MARGIN, observedGap);
       int hardDropThreshold =
-          Math.max(HARD_DROP_MIN_THRESHOLD, targetBuffered + HARD_DROP_EXTRA_MARGIN);
+          Math.max(HARD_DROP_MIN_THRESHOLD, targetBuffered + burstHeadroom);
 
       int r = readIdx.get();
       int w = writeIdx.get();
@@ -824,9 +877,14 @@ public final class RemoteAudioRnnoiseEngine {
       }
 
       if (avail <= 0) {
-        primed = false;
+        // 再プリロールはしない。データが戻ったら 2.5ms のフェードインで即復帰する。
         readFrac = 0.0;
-        underrunCount.incrementAndGet();
+        fadeInRemaining = FADE_SAMPLES;
+        // 無音区間の立ち上がりだけを 1 回として数える。
+        if (!starving) {
+          starving = true;
+          underrunCount.incrementAndGet();
+        }
         return;
       }
 
@@ -866,8 +924,14 @@ public final class RemoteAudioRnnoiseEngine {
         readIdx.lazySet(r + toRead);
         readFrac = 0.0;
         if (underrun) {
-          primed = false;
-          underrunCount.incrementAndGet();
+          // 再プリロールはしない。次のデータでフェードインして即復帰する。
+          fadeInRemaining = FADE_SAMPLES;
+          if (!starving) {
+            starving = true;
+            underrunCount.incrementAndGet();
+          }
+        } else {
+          starving = false;
         }
         return;
       }
@@ -912,9 +976,15 @@ public final class RemoteAudioRnnoiseEngine {
       }
       readIdx.lazySet(r + advance);
       if (underrun) {
-        primed = false;
+        // 再プリロールはしない。次のデータでフェードインして即復帰する。
         readFrac = 0.0;
-        underrunCount.incrementAndGet();
+        fadeInRemaining = FADE_SAMPLES;
+        if (!starving) {
+          starving = true;
+          underrunCount.incrementAndGet();
+        }
+      } else {
+        starving = false;
       }
     }
   }

@@ -10,17 +10,20 @@
 
 namespace flutter_webrtc_plugin {
 
-// Lock-free SPSC jitter buffer with adaptive preroll, deadband-gated gentle
-// drift compensation, and click-free fade/crossfade recovery for 48kHz mono
-// int16 PCM streams.
+// Lock-free SPSC jitter buffer whose target follows the producer's burst size,
+// with deadband-gated gentle drift compensation and click-free fade/crossfade
+// recovery for 48kHz mono int16 PCM streams.
 class RemoteAudioJitterBuffer {
  public:
   static constexpr size_t kFrameSize = 480;              // 10ms @ 48kHz
-  static constexpr size_t kRingCapacity = 16384;         // ~341ms (power of 2)
+  static constexpr size_t kRingCapacity = 65536;         // ~1365ms (power of 2)
   static constexpr size_t kRingMask = kRingCapacity - 1;
   // 目標バッファ長の下限は実行中に変更できる（デバッグ用）。
-  // 実効値は max(設定値, 観測コールバック長 + 30ms) のため、20ms を設定しても
-  // 実効値が 20ms を下回ることはない。
+  // 実効値は max(設定値, 観測コールバック長 + 30ms, producer バースト長 + 30ms)
+  // のため、20ms を設定しても実効値が 20ms を下回ることはない。
+  static constexpr size_t kMaxAdaptiveTarget = kFrameSize * 40;  // 400ms
+  // NotifyProducerGap 1 回あたりの減衰量（48 samples = 1ms）。
+  static constexpr size_t kProducerGapDecay = kFrameSize / 10;
   static constexpr size_t kMinTargetBufferedSamples = kFrameSize * 2;   // 20ms
   static constexpr size_t kMaxTargetBufferedSamples = kFrameSize * 20;  // 200ms
   static constexpr size_t kDefaultTargetBufferedSamples =
@@ -43,13 +46,16 @@ class RemoteAudioJitterBuffer {
     size_t available_samples = 0;
     // 直近の MixInto で使われた実効目標バッファ長（samples）。
     size_t target_buffered = 0;
+    // 実効目標バッファ長（producer バースト追従を含む）。ログ用。
+    size_t adaptive_target = 0;
   };
 
   RemoteAudioJitterBuffer() = default;
 
   // May be called from any thread (e.g., a settings change on the UI thread).
   // 目標バッファ長の下限を samples 単位で指定する。範囲外は clamp する。
-  // 実効値は次回以降の MixInto で max(設定値, 観測コールバック長 + 30ms) となる。
+  // 実効値は次回以降の MixInto で
+  // max(設定値, 観測コールバック長 + 30ms, producer バースト長 + 30ms) となる。
   void SetTargetBuffered(size_t samples) {
     if (samples < kMinTargetBufferedSamples) {
       samples = kMinTargetBufferedSamples;
@@ -61,6 +67,32 @@ class RemoteAudioJitterBuffer {
 
   size_t target_buffered_samples() const {
     return target_buffered_.load(std::memory_order_relaxed);
+  }
+
+  // May be called from any thread (producer の OnData / consumer の MixInto)。
+  // 観測した producer の到着間隔（samples）を通知する。即時に上がり、
+  // 呼び出し 1 回あたり 1ms ずつ緩やかに減衰する。
+  // samples は上限（400ms）に clamp して保存し、0 のときも減衰だけ進める
+  // （バースト中に減衰が止まらないようにするため）。
+  void NotifyProducerGap(size_t samples) {
+    const size_t clamped = (std::min)(samples, kMaxAdaptiveTarget);
+    size_t cur = observed_producer_gap_.load(std::memory_order_relaxed);
+    do {
+      const size_t decayed =
+          (cur > kProducerGapDecay) ? (cur - kProducerGapDecay) : 0;
+      const size_t next = (std::max)(decayed, clamped);
+      if (observed_producer_gap_.compare_exchange_weak(
+              cur, next, std::memory_order_relaxed,
+              std::memory_order_relaxed)) {
+        return;
+      }
+    } while (true);
+  }
+
+  // ミュート解除時などに適応状態を捨てる。任意のスレッドから呼べる。
+  void ResetProducerGap() {
+    observed_producer_gap_.store(0, std::memory_order_relaxed);
+    starving_.store(false, std::memory_order_relaxed);
   }
 
   // Producer-only (WebRTC audio thread).
@@ -94,6 +126,7 @@ class RemoteAudioJitterBuffer {
     fade_in_remaining_ = 0;
     xfade_remaining_ = 0;
     xfade_total_ = 0;
+    starving_.store(false, std::memory_order_relaxed);
   }
 
   // Consumer-only (audio playback callback thread).
@@ -112,13 +145,22 @@ class RemoteAudioJitterBuffer {
                              std::memory_order_relaxed);
     }
 
+    const size_t observed_gap =
+        observed_producer_gap_.load(std::memory_order_relaxed);
+    const size_t adaptive =
+        (std::min)(observed_gap + kFrameSize * 3, kMaxAdaptiveTarget);
     const size_t target_buffered =
-        (std::max)(target_buffered_.load(std::memory_order_relaxed),
-                   observed_max_frame_count_ + kFrameSize * 3);
+        (std::max)({target_buffered_.load(std::memory_order_relaxed),
+                    observed_max_frame_count_ + kFrameSize * 3,
+                    adaptive});
     last_target_buffered_.store(target_buffered, std::memory_order_relaxed);
+    last_adaptive_target_.store(adaptive, std::memory_order_relaxed);
+    // producer のバースト振幅が 80ms を超える場合は、その分だけハードドロップの
+    // 余裕を広げる（定常バーストで hard drop が再発しないように）。
+    const size_t burst_headroom =
+        (std::max)(kHardDropExtraMargin, observed_gap);
     const size_t hard_drop_threshold =
-        (std::max)(kHardDropMinThreshold,
-                   target_buffered + kHardDropExtraMargin);
+        (std::max)(kHardDropMinThreshold, target_buffered + burst_headroom);
 
     size_t r = read_idx_.load(std::memory_order_relaxed);
     const size_t w = write_idx_.load(std::memory_order_acquire);
@@ -150,9 +192,13 @@ class RemoteAudioJitterBuffer {
     }
 
     if (avail == 0) {
-      primed_ = false;
+      // 再プリロールはしない。データが戻ったら 2.5ms のフェードインで即復帰する。
       read_frac_ = 0.0;
-      underrun_count_.fetch_add(1, std::memory_order_relaxed);
+      fade_in_remaining_ = kFadeSamples;
+      // 無音区間の立ち上がりだけを 1 回として数える。
+      if (!starving_.exchange(true, std::memory_order_relaxed)) {
+        underrun_count_.fetch_add(1, std::memory_order_relaxed);
+      }
       return;
     }
 
@@ -197,8 +243,13 @@ class RemoteAudioJitterBuffer {
       read_idx_.store(r + to_read, std::memory_order_release);
       read_frac_ = 0.0;
       if (underrun) {
-        primed_ = false;
-        underrun_count_.fetch_add(1, std::memory_order_relaxed);
+        // 再プリロールはしない。次のデータでフェードインして即復帰する。
+        fade_in_remaining_ = kFadeSamples;
+        if (!starving_.exchange(true, std::memory_order_relaxed)) {
+          underrun_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        starving_.store(false, std::memory_order_relaxed);
       }
       return;
     }
@@ -246,9 +297,14 @@ class RemoteAudioJitterBuffer {
     read_idx_.store(r + advance, std::memory_order_release);
 
     if (underrun) {
-      primed_ = false;
+      // 再プリロールはしない。次のデータでフェードインして即復帰する。
       read_frac_ = 0.0;
-      underrun_count_.fetch_add(1, std::memory_order_relaxed);
+      fade_in_remaining_ = kFadeSamples;
+      if (!starving_.exchange(true, std::memory_order_relaxed)) {
+        underrun_count_.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else {
+      starving_.store(false, std::memory_order_relaxed);
     }
   }
 
@@ -262,6 +318,8 @@ class RemoteAudioJitterBuffer {
     s.max_frame_count = max_frame_count_.load(std::memory_order_relaxed);
     s.available_samples = w - r;
     s.target_buffered = last_target_buffered_.load(std::memory_order_relaxed);
+    s.adaptive_target =
+        last_adaptive_target_.load(std::memory_order_relaxed);
     return s;
   }
 
@@ -306,8 +364,13 @@ class RemoteAudioJitterBuffer {
   std::atomic<size_t> max_frame_count_{kFrameSize};
   // 目標バッファ長の下限（samples）。任意のスレッドから変更できる。
   std::atomic<size_t> target_buffered_{kDefaultTargetBufferedSamples};
+  // 観測した producer の到着間隔（samples）。producer/consumer どちらからも
+  // 更新され得るため atomic。即時上昇・緩やか減衰。
+  std::atomic<size_t> observed_producer_gap_{0};
   // 直近の実効目標バッファ長（stats 用、consumer が書き込む）。
   std::atomic<size_t> last_target_buffered_{kDefaultTargetBufferedSamples};
+  // 直近の適応分（producer バースト追従のみ）の値（stats 用）。
+  std::atomic<size_t> last_adaptive_target_{0};
 
   // Consumer-only state.
   bool primed_ = false;
@@ -317,6 +380,9 @@ class RemoteAudioJitterBuffer {
   std::array<int16_t, kFadeSamples> xfade_old_{};
   size_t xfade_remaining_ = 0;
   size_t xfade_total_ = 0;
+  // 無音（アンダーラン）区間の継続中フラグ。立ち上がりだけを数えるために使う。
+  // ResetProducerGap が他スレッドからも触るため atomic にしている。
+  std::atomic<bool> starving_{false};
 };
 
 }  // namespace flutter_webrtc_plugin

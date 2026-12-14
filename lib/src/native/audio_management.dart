@@ -109,7 +109,8 @@ class NativeAudioManagement {
   /// native side (20-200ms); on unsupported platforms returns [ms] unchanged.
   ///
   /// This is a lower bound: the effective target is
-  /// `max(ms, observedCallbackMs + 30)`.
+  /// `max(ms, observedCallbackMs + 30, producerBurstMs + 30)` and follows the
+  /// remote sender's burst size up to 400ms.
   static Future<int> setRemoteAudioJitterBufferMs(int ms) async {
     if (kIsWeb) return ms;
     try {

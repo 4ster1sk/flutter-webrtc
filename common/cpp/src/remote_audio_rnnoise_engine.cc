@@ -152,9 +152,16 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     if (muted) {
       jitter_buf_.RequestFlush();
     }
+    // ミュート解除直後の巨大な gap で target が跳ねないよう、到着間隔の
+    // 観測値をリセットする（mute 中の OnData は last_ondata_ns_ を進めるため、
+    // 解除時にも 0 にして次の 1 回を gap 計測の対象外にする）。
+    last_ondata_ns_.store(0, std::memory_order_relaxed);
+    jitter_buf_.ResetProducerGap();
   }
 
   void Deactivate() { active_.store(false, std::memory_order_release); }
+
+  bool IsMuted() const { return muted_.load(std::memory_order_relaxed); }
 
   // 目標バッファ長（ms）を即時反映する。次回の MixInto から有効になる。
   void SetTargetMs(int ms) {
@@ -180,7 +187,6 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     uint64_t max_gap_ns = 0;
     int last_input_rate = 0;
     uint64_t consumed_samples = 0;
-    uint64_t mix_calls = 0;
     bool has_cb = false;
     size_t cb_min = 0;
     size_t cb_max = 0;
@@ -197,10 +203,9 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     s.last_input_rate = last_input_rate_.exchange(0, std::memory_order_relaxed);
     s.consumed_samples =
         consumed_samples_.exchange(0, std::memory_order_relaxed);
-    s.mix_calls = mix_calls_.exchange(0, std::memory_order_relaxed);
     const size_t cb_min = cb_min_.exchange(SIZE_MAX, std::memory_order_relaxed);
     const size_t cb_max = cb_max_.exchange(0, std::memory_order_relaxed);
-    s.has_cb = cb_min != SIZE_MAX;
+    s.has_cb = cb_min != SIZE_MAX && cb_max >= cb_min;
     s.cb_min = s.has_cb ? cb_min : 0;
     s.cb_max = s.has_cb ? cb_max : 0;
     const size_t avail_min =
@@ -224,17 +229,24 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     }
 
     const auto* pcm = static_cast<const int16_t*>(audio_data);
+    const int64_t now_ns = SteadyNowNs();
     if (muted_.load(std::memory_order_relaxed)) {
       accum_len_ = 0;
+      // ミュート期間を maxGap に含めない（解除直後に巨大な gap を出さない）。
+      last_ondata_ns_.store(now_ns, std::memory_order_relaxed);
       return;
     }
 
     // 診断: 有効な OnData のみを区間集計する（muted/不正データは上で return）。
-    const int64_t now_ns = SteadyNowNs();
     const int64_t prev_ns =
         last_ondata_ns_.exchange(now_ns, std::memory_order_relaxed);
     if (prev_ns > 0 && now_ns > prev_ns) {
       UpdateAtomicMaxU64(max_gap_ns_, static_cast<uint64_t>(now_ns - prev_ns));
+      // producer の到着間隔（バースト長）を目標バッファ長へ反映する。
+      const size_t gap_samples = static_cast<size_t>(
+          static_cast<uint64_t>(now_ns - prev_ns) * kSampleRate /
+          1000000000ULL);
+      jitter_buf_.NotifyProducerGap(gap_samples);
     }
     ondata_calls_.fetch_add(1, std::memory_order_relaxed);
     last_input_rate_.store(sample_rate, std::memory_order_relaxed);
@@ -300,7 +312,6 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     // 「consumer が回っているか」を見たいので primed/muted 判定より前に置く）。
     const size_t avail_now = jitter_buf_.GetStats().available_samples;
     consumed_samples_.fetch_add(frame_count, std::memory_order_relaxed);
-    mix_calls_.fetch_add(1, std::memory_order_relaxed);
     UpdateAtomicMin(cb_min_, frame_count);
     UpdateAtomicMax(cb_max_, frame_count);
     UpdateAtomicMin(avail_min_, avail_now);
@@ -360,7 +371,6 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   std::atomic<int> last_input_rate_{0};
   // consumer 側: MixInto を呼ぶ miniaudio 再生コールバックのみが更新する。
   std::atomic<uint64_t> consumed_samples_{0};
-  std::atomic<uint64_t> mix_calls_{0};
   std::atomic<size_t> cb_min_{SIZE_MAX};
   std::atomic<size_t> cb_max_{0};
   std::atomic<size_t> avail_min_{SIZE_MAX};
@@ -458,13 +468,17 @@ void RemoteAudioRnnoiseEngine::LogTrackStats(double interval_s) {
       out += kv.first;
       out += " target=";
       out += std::to_string(to_ms(target_samples));
+      out += "ms adaptive=";
+      out += std::to_string(to_ms(stats.adaptive_target));
       out += "ms avail=";
       out += std::to_string(to_ms(stats.available_samples));
       out += "ms(min=";
       out += live.has_avail ? std::to_string(to_ms(live.avail_min)) : "-";
       out += ",max=";
       out += live.has_avail ? std::to_string(to_ms(live.avail_max)) : "-";
-      out += ") prod=";
+      out += ") muted=";
+      out += kv.second->IsMuted() ? "1" : "0";
+      out += " prod=";
       out += std::to_string(per_sec(live.pushed_samples));
       out += "/s cons=";
       out += std::to_string(per_sec(live.consumed_samples));

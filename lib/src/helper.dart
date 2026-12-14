@@ -189,8 +189,10 @@ class Helper {
 
   /// リモート音声の RNNoise 再生に使うジッターバッファの目標長（ms）を設定する
   /// （Linux / Windows / Android）。ネイティブ側で 20〜200ms に丸められた値を返す。
-  /// これは下限値であり、実効値は「設定値」と「観測した再生コールバック長 + 30ms」の
-  /// 大きい方になる。対応していないプラットフォームでは [ms] をそのまま返す。
+  /// これは下限値であり、実効値は「設定値」「観測した再生コールバック長 + 30ms」
+  /// 「観測した相手側の送信バースト長 + 30ms」のうち最大のものになる
+  /// （バースト追従の上限は 400ms）。対応していないプラットフォームでは
+  /// [ms] をそのまま返す。
   static Future<int> setRemoteAudioJitterBufferMs(int ms) =>
       NativeAudioManagement.setRemoteAudioJitterBufferMs(ms);
 
