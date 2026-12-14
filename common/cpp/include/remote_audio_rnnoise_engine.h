@@ -84,11 +84,19 @@ class RemoteAudioRnnoiseEngine {
   // interval_s は前回ログからの経過秒数（毎秒レートの換算に使う）。
   void LogTrackStats(double interval_s);
 
+  // RNNoise 推論を WebRTC の Playout スレッド（OnData）から切り離すための
+  // 専用ワーカースレッド。コンストラクタで開始し Shutdown() で停止する。
+  void RnnoiseWorkerLoop();
+  void StopRnnoiseWorker();
+  void NotifyRnnoiseWorker();
+
   // Protects tracks_ and device lifecycle (never held while calling
   // RTCAudioTrack::RemoveSink).
   std::mutex mutex_;
   // Protects active_sinks_ read by the audio callback.
   std::mutex callback_mutex_;
+  // Protects worker_sinks_ read by the RNNoise worker thread.
+  std::mutex worker_sinks_mutex_;
 
   // 診断スレッドの待機・停止用（mutex_ とは独立に扱う）。
   std::mutex diagnostics_mutex_;
@@ -97,8 +105,17 @@ class RemoteAudioRnnoiseEngine {
   bool diagnostics_stop_ = false;
   std::atomic<bool> diagnostics_running_{false};
 
+  // RNNoise ワーカースレッドの待機・停止用（mutex_ とは独立に扱う）。
+  std::mutex worker_mutex_;
+  std::condition_variable worker_cv_;
+  std::thread worker_thread_;
+  bool worker_stop_ = false;
+  std::atomic<bool> worker_running_{false};
+  std::atomic<bool> worker_has_work_{false};
+
   std::unordered_map<std::string, std::shared_ptr<TrackSink>> tracks_;
   std::vector<std::shared_ptr<TrackSink>> active_sinks_;
+  std::vector<std::shared_ptr<TrackSink>> worker_sinks_;
   std::vector<float> mix_scratch_;
 
   std::string output_device_id_;

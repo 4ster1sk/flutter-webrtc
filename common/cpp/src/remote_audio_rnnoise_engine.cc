@@ -119,11 +119,16 @@ std::string NativePlaybackDeviceIdString(ma_backend backend,
 
 class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
  public:
-  TrackSink(libwebrtc::scoped_refptr<libwebrtc::RTCAudioTrack> track,
+  static constexpr size_t kRawRingCapacity = 32768;  // ~682ms @ 48kHz (power of 2)
+  static constexpr size_t kRawRingMask = kRawRingCapacity - 1;
+
+  TrackSink(RemoteAudioRnnoiseEngine* owner,
+            libwebrtc::scoped_refptr<libwebrtc::RTCAudioTrack> track,
             MvRnnoiseState* rnnoise,
             double initial_volume,
             int jitter_buffer_ms)
-      : track_(std::move(track)),
+      : owner_(owner),
+        track_(std::move(track)),
         rnnoise_(rnnoise),
         volume_(ClampVolume(initial_volume)),
         muted_(track_ ? !track_->enabled() : false) {
@@ -150,6 +155,7 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
   void SetMuted(bool muted) {
     muted_.store(muted, std::memory_order_relaxed);
     if (muted) {
+      raw_flush_requested_.store(true, std::memory_order_release);
       jitter_buf_.RequestFlush();
     }
     // ミュート解除直後の巨大な gap で target が跳ねないよう、到着間隔の
@@ -326,9 +332,59 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
     jitter_buf_.MixInto(mix_buf, frame_count, gain);
   }
 
+  // Called only from the dedicated RNNoise worker thread.
+  // Drains queued 10ms raw PCM frames, runs RNNoise, and pushes to jitter_buf_.
+  bool DrainRawToJitterBuffer() {
+    if (!active_.load(std::memory_order_acquire)) return false;
+
+    if (raw_flush_requested_.exchange(false, std::memory_order_acq_rel) ||
+        muted_.load(std::memory_order_relaxed)) {
+      const size_t w = raw_write_idx_.load(std::memory_order_acquire);
+      raw_read_idx_.store(w, std::memory_order_release);
+      return false;
+    }
+
+    bool processed_any = false;
+    while (active_.load(std::memory_order_acquire) &&
+           !muted_.load(std::memory_order_relaxed)) {
+      const size_t r = raw_read_idx_.load(std::memory_order_relaxed);
+      const size_t w = raw_write_idx_.load(std::memory_order_acquire);
+      if (w - r < kFrameSize) break;
+
+      for (size_t i = 0; i < kFrameSize; ++i) {
+        worker_frame_[i] = raw_ring_[(r + i) & kRawRingMask];
+      }
+      raw_read_idx_.store(r + kFrameSize, std::memory_order_release);
+
+      mv_rnnoise_process_i16(rnnoise_, worker_frame_.data(), kFrameSize);
+      if (jitter_buf_.Push(worker_frame_.data(), kFrameSize)) {
+        pushed_samples_.fetch_add(kFrameSize, std::memory_order_relaxed);
+      }
+      processed_any = true;
+    }
+    return processed_any;
+  }
+
  private:
+  bool PushRawFrame(const int16_t* samples, size_t count) {
+    const size_t w = raw_write_idx_.load(std::memory_order_relaxed);
+    const size_t r = raw_read_idx_.load(std::memory_order_acquire);
+    const size_t used = w - r;
+    const size_t free_space =
+        (used < kRawRingCapacity) ? (kRawRingCapacity - used) : 0;
+    if (free_space < count) {
+      return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      raw_ring_[(w + i) & kRawRingMask] = samples[i];
+    }
+    raw_write_idx_.store(w + count, std::memory_order_release);
+    return true;
+  }
+
   void PushMono48k(const int16_t* samples, size_t count) {
     size_t offset = 0;
+    bool pushed_any = false;
     while (offset < count) {
       const size_t need = kFrameSize - accum_len_;
       const size_t take = (std::min)(need, count - offset);
@@ -338,20 +394,31 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
       offset += take;
 
       if (accum_len_ == kFrameSize) {
-        mv_rnnoise_process_i16(rnnoise_, accum_.data(), kFrameSize);
-        if (jitter_buf_.Push(accum_.data(), kFrameSize)) {
-          pushed_samples_.fetch_add(kFrameSize, std::memory_order_relaxed);
+        if (PushRawFrame(accum_.data(), kFrameSize)) {
+          pushed_any = true;
         }
         accum_len_ = 0;
       }
     }
+    if (pushed_any && owner_) {
+      owner_->NotifyRnnoiseWorker();
+    }
   }
 
+  RemoteAudioRnnoiseEngine* owner_ = nullptr;
   libwebrtc::scoped_refptr<libwebrtc::RTCAudioTrack> track_;
   MvRnnoiseState* rnnoise_ = nullptr;
   std::atomic<float> volume_{1.0f};
   std::atomic<bool> muted_{false};
   std::atomic<bool> active_{true};
+
+  // Lock-free SPSC ring between OnData (WebRTC audio thread) and RNNoise worker.
+  std::array<int16_t, kRawRingCapacity> raw_ring_{};
+  std::atomic<size_t> raw_read_idx_{0};
+  std::atomic<size_t> raw_write_idx_{0};
+  std::atomic<bool> raw_flush_requested_{false};
+  // Worker-only scratch frame for RNNoise inference.
+  std::array<int16_t, kFrameSize> worker_frame_{};
 
   // Producer-only (WebRTC audio thread) state.
   std::vector<int16_t> mono_scratch_;
@@ -380,6 +447,9 @@ class RemoteAudioRnnoiseEngine::TrackSink : public libwebrtc::AudioTrackSink {
 };
 
 RemoteAudioRnnoiseEngine::RemoteAudioRnnoiseEngine() {
+  worker_running_.store(true, std::memory_order_relaxed);
+  worker_thread_ =
+      std::thread(&RemoteAudioRnnoiseEngine::RnnoiseWorkerLoop, this);
   diagnostics_running_.store(true, std::memory_order_relaxed);
   diagnostics_thread_ =
       std::thread(&RemoteAudioRnnoiseEngine::DiagnosticsLoop, this);
@@ -442,6 +512,60 @@ void RemoteAudioRnnoiseEngine::StopDiagnostics() {
   // join 中は mutex_ を保持しない（DiagnosticsLoop は mutex_ を取るため）。
   if (diagnostics_thread_.joinable()) {
     diagnostics_thread_.join();
+  }
+}
+
+void RemoteAudioRnnoiseEngine::NotifyRnnoiseWorker() {
+  worker_has_work_.store(true, std::memory_order_release);
+  worker_cv_.notify_one();
+}
+
+void RemoteAudioRnnoiseEngine::RnnoiseWorkerLoop() {
+  std::vector<std::shared_ptr<TrackSink>> local_sinks;
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(worker_mutex_);
+      auto ready = [this] {
+        return worker_stop_ || worker_has_work_.load(std::memory_order_acquire);
+      };
+      if (local_sinks.empty()) {
+        worker_cv_.wait(lock, ready);
+      } else {
+        // ロックレス通知との境界レースがあっても最大 5ms 以内に起床する。
+        worker_cv_.wait_for(lock, std::chrono::milliseconds(5), ready);
+      }
+      if (worker_stop_) break;
+      worker_has_work_.store(false, std::memory_order_relaxed);
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(worker_sinks_mutex_);
+      local_sinks = worker_sinks_;
+    }
+
+    bool any_processed = true;
+    while (any_processed) {
+      any_processed = false;
+      for (const auto& sink : local_sinks) {
+        if (sink->DrainRawToJitterBuffer()) {
+          any_processed = true;
+        }
+      }
+    }
+  }
+}
+
+void RemoteAudioRnnoiseEngine::StopRnnoiseWorker() {
+  if (!worker_running_.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_stop_ = true;
+  }
+  worker_cv_.notify_all();
+  if (worker_thread_.joinable()) {
+    worker_thread_.join();
   }
 }
 
@@ -551,8 +675,22 @@ void RemoteAudioRnnoiseEngine::RebuildActiveSinksLocked() {
   for (const auto& kv : tracks_) {
     next.push_back(kv.second);
   }
-  std::lock_guard<std::mutex> cb_lock(callback_mutex_);
-  active_sinks_.swap(next);
+  std::vector<std::shared_ptr<TrackSink>> next_worker = next;
+  {
+    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+    active_sinks_.swap(next);
+  }
+  {
+    std::lock_guard<std::mutex> w_lock(worker_sinks_mutex_);
+    worker_sinks_.swap(next_worker);
+  }
+  {
+    // local_sinks が空で無期限 wait しているワーカーへの取りこぼしを防ぐため、
+    // 非 RT 経路のここだけは worker_mutex_ を介して通知する。
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_has_work_.store(true, std::memory_order_release);
+  }
+  worker_cv_.notify_one();
 }
 
 bool RemoteAudioRnnoiseEngine::EnsurePlaybackStartedLocked() {
@@ -718,7 +856,8 @@ bool RemoteAudioRnnoiseEngine::SetTrackNoiseSuppression(
     }
 
     created = std::make_shared<TrackSink>(
-        track, state, volume, jitter_buffer_ms_.load(std::memory_order_relaxed));
+        this, track, state, volume,
+        jitter_buffer_ms_.load(std::memory_order_relaxed));
     tracks_[track_id] = created;
     RebuildActiveSinksLocked();
   }
@@ -784,8 +923,9 @@ void RemoteAudioRnnoiseEngine::RemoveTrack(const std::string& track_id) {
 }
 
 void RemoteAudioRnnoiseEngine::Shutdown() {
-  // 診断スレッドを先に止めて join する（mutex_ は保持しない）。
+  // 診断スレッドと RNNoise ワーカースレッドを先に止めて join する（mutex_ は保持しない）。
   StopDiagnostics();
+  StopRnnoiseWorker();
   std::vector<std::shared_ptr<TrackSink>> removed;
   {
     std::lock_guard<std::mutex> lock(mutex_);
