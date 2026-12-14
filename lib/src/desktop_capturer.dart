@@ -67,4 +67,13 @@ abstract class DesktopCapturer {
 
   /// Updates the list of screen sources of the specified types
   Future<bool> updateSources({required List<SourceType> types});
+
+  /// Fetches a JPEG-encoded thumbnail for [source].
+  ///
+  /// The returned bytes can be shown with `Image.memory`. Returns null when the
+  /// source has no thumbnail (including an empty native result).
+  /// Implementations that do not support thumbnails (for example web) leave
+  /// this unimplemented.
+  Future<Uint8List?> getThumbnail(DesktopCapturerSource source) =>
+      throw UnimplementedError();
 }

@@ -7,6 +7,7 @@ import 'package:webrtc_interface/webrtc_interface.dart';
 import '../helper.dart';
 import 'event_channel.dart';
 import 'media_stream_impl.dart';
+import 'media_stream_track_impl.dart';
 import 'utils.dart';
 
 class MediaDeviceNative extends MediaDevices {
@@ -24,6 +25,16 @@ class MediaDeviceNative extends MediaDevices {
     switch (map['event']) {
       case 'onDeviceChange':
         ondevicechange?.call(null);
+        break;
+      case 'onDesktopCaptureEnded':
+        // The native desktop capturer stopped (for example, the shared window
+        // was closed). This also fires for an app-initiated stop, and may not
+        // fire when a peer connection sender keeps the source alive, so
+        // consumers must treat it idempotently.
+        final trackId = map['trackId'];
+        if (trackId is String) {
+          MediaStreamTrackNative.notifyEnded(trackId);
+        }
         break;
     }
   }

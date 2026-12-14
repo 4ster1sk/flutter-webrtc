@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -18,6 +19,7 @@
 #include "rtc_audio_track.h"
 #include "rtc_desktop_capturer.h"
 #include "rtc_desktop_media_list.h"
+#include "rtc_video_processor.h"
 
 namespace flutter_webrtc_plugin {
 
@@ -78,7 +80,63 @@ class FlutterScreenCapture : public MediaListObserver,
   // from the worker thread directly.
   void PostResult(std::function<void()> reply);
 
- private:
+  // Stops the loopback capturer (if any) and releases the audio source it was
+  // fed from. Idempotent: both Stop() implementations tolerate being called
+  // twice, and a null capturer is a no-op. Takes `loopback_mutex_`, so it can
+  // be called from any thread.
+  void StopLoopback();
+
+  // The body of StopLoopback(). The caller must hold `loopback_mutex_`.
+  void StopLoopbackLocked();
+
+  // A downscaler attached to a screen-share track.
+  //
+  // The source holds a raw pointer to `processor`, so the processor must stay
+  // alive until RemoveProcessor() has returned. It is registered with
+  // `FlutterWebRTCBase::AddVideoProcessor`, which makes the track dispose path
+  // (RemoveVideoSourceForId) detach it while the source is still alive. The
+  // entry is marked `stopped` from OnStop, and detach/free happens later on the
+  // platform thread in ReleaseScalers(): OnStop usually runs on the capture
+  // thread (a track dispose can also deliver it on the platform thread) and the
+  // source is usually being destroyed at that point, so it is not safe to touch
+  // the source (or the processor) from there. ReleaseScalers() runs on the next
+  // getDisplayMedia and on teardown. Entries whose OnStop never arrives (for
+  // example, a peer connection sender keeps the source alive) stay until
+  // teardown; they are detached then, and cost only the small processor object.
+  struct ScreenShareScaler {
+    // Identity of the capturer, compared as a raw pointer. Holding a reference
+    // would keep the capturer (and its capture thread) alive, which would
+    // suppress the OnStop() notification used to mark this entry stopped.
+    RTCDesktopCapturer* capturer = nullptr;
+    std::string track_id;
+    std::shared_ptr<RTCVideoProcessor> processor;
+    bool stopped = false;
+  };
+
+  // Detaches and frees scalers whose capture has stopped, or all of them when
+  // `include_running` is set (plugin teardown). Must run on the platform
+  // thread: it calls into the shared `video_sources_` registry and
+  // RemoveProcessor() waits for a frame in flight. Removal is safe whether or
+  // not the track was already disposed: a disposed track was detached by
+  // RemoveVideoSourceForId before its source could be destroyed, and a live
+  // entry is detached here.
+  void ReleaseScalers(bool include_running);
+
+  // Removes `capturer` from `desktop_capture_tracks_` and returns the track id
+  // it was feeding, or an empty string when there is no entry. The caller must
+  // hold `capturers_mutex_`, which also guards `active_capturers_`.
+  std::string TakeDesktopCaptureTrackId(RTCDesktopCapturer* capturer);
+
+  // Sends {"event": "onDesktopCaptureEnded", "trackId": ...} to Dart. No-op
+  // when `track_id` is empty or the plugin is being torn down.
+  //
+  // The event means "the native desktop capturer stopped". It can therefore
+  // fire for an app-initiated stop (track.dispose()/stream.dispose()) as well
+  // as for an OS-side end (for example the shared window closing), so callers
+  // must treat it idempotently. It may not fire at all when a peer connection
+  // sender keeps the source alive after the app disposes its stream.
+  void NotifyDesktopCaptureEnded(const std::string& track_id);
+
   FlutterWebRTCBase* base_;
 
   // Set when teardown starts. Worker tasks no longer reply after that.
@@ -123,11 +181,34 @@ class FlutterScreenCapture : public MediaListObserver,
   std::mutex capturers_mutex_;
   std::vector<scoped_refptr<RTCDesktopCapturer>> active_capturers_;
 
+  // Track ids of the video tracks created by GetDisplayMedia, keyed by the
+  // capturer that feeds them. The key is a raw pointer compared by value:
+  // holding a reference would keep the capturer (and its capture thread)
+  // alive, which would suppress the OnStop()/OnError() used to report the end
+  // to Dart. Guarded by `capturers_mutex_`.
+  std::map<RTCDesktopCapturer*, std::string> desktop_capture_tracks_;
+
   // Loopback audio capturer active during a screen-share session.
   // Null when not capturing or on platforms without loopback support.
   std::unique_ptr<LoopbackCapturer> loopback_capturer_;
   // The custom audio source fed by the loopback capturer.
   scoped_refptr<RTCAudioSource> loopback_audio_source_;
+  // The capturer whose screen share owns the loopback session above, compared
+  // as a raw pointer so this does not keep it alive. Null when no loopback is
+  // running. A second getDisplayMedia replaces the session, and the OnStop()
+  // of the replaced share must not stop the replacement's capture.
+  RTCDesktopCapturer* loopback_video_capturer_ = nullptr;
+  // Serializes the loopback session state, which getDisplayMedia() (platform
+  // thread) and OnStop() (usually the capture thread) both change. Without it a
+  // share stopping while the next one starts could Stop() and free the same
+  // capturer twice.
+  std::mutex loopback_mutex_;
+
+  // Downscalers of the running screen shares. Guarded by `scalers_mutex_`
+  // because OnStop() (usually the capture thread) marks entries while
+  // getDisplayMedia (platform thread) adds and releases them.
+  std::mutex scalers_mutex_;
+  std::vector<ScreenShareScaler> scalers_;
 };
 
 }  // namespace flutter_webrtc_plugin

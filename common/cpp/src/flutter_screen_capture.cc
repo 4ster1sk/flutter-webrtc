@@ -3,8 +3,13 @@
 
 #include "task_runner.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -34,6 +39,211 @@ void ReleaseOnCurrentThread(scoped_refptr<RTCDesktopCapturer> capturer) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
 }
+
+// Requested capture dimensions are clamped to this range. The lower bound is
+// the smallest output I420 can represent (2x2), so a value the caller asked for
+// is never silently enlarged. The upper bound is a defensive limit: a larger
+// request is already a no-op for the downscaler (scale >= 1 passes frames
+// through), but clamping keeps a bogus value from reaching arithmetic and
+// allocation sizes that assume a sane resolution.
+constexpr double kMinRequestedDimension = 2.0;
+constexpr double kMaxRequestedDimension = 16384.0;
+
+// Reads a positive numeric constraint, accepting a double, an integer or a
+// numeric string: the same map carries values that Dart encoded as num, and
+// browser-style constraints are often strings ("1280"). Returns 0 when the key
+// is absent, is not numeric, or is not positive, which callers treat as "no
+// limit".
+double FindPositiveNumber(const EncodableMap& map, const std::string& key) {
+  auto it = map.find(EncodableValue(key));
+  if (it == map.end()) {
+    return 0.0;
+  }
+  const EncodableValue& value = it->second;
+  double number = 0.0;
+  if (TypeIs<double>(value)) {
+    number = GetValue<double>(value);
+  } else if (TypeIs<int32_t>(value)) {
+    number = GetValue<int32_t>(value);
+  } else if (TypeIs<int64_t>(value)) {
+    number = static_cast<double>(GetValue<int64_t>(value));
+  } else if (TypeIs<std::string>(value)) {
+    const std::string& text = GetValue<std::string>(value);
+    char* end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0') {
+      return 0.0;
+    }
+    number = parsed;
+  } else {
+    return 0.0;
+  }
+  if (!std::isfinite(number) || number <= 0.0) {
+    return 0.0;
+  }
+  return number;
+}
+
+int ClampRequestedDimension(double value) {
+  if (value <= 0.0) {
+    return 0;
+  }
+  return static_cast<int>(
+      std::min(std::max(value, kMinRequestedDimension), kMaxRequestedDimension));
+}
+
+// One destination column's horizontal taps, in 8-bit fixed point. Kept at
+// namespace scope so the downscaler can reuse a single table across frames.
+struct BilinearTap {
+  int x0;
+  int x1;
+  int weight;
+};
+
+// Bilinear scale of one I420 plane. Strides are respected and the source taps
+// are clamped to the plane, so no read goes outside `src_w` x `src_h`.
+// `taps` is scratch storage owned by the caller and reused across frames.
+void ScalePlaneBilinear(const uint8_t* src, int src_stride, int src_w,
+                        int src_h, uint8_t* dst, int dst_stride, int dst_w,
+                        int dst_h, std::vector<BilinearTap>& taps) {
+  if (taps.size() < static_cast<size_t>(dst_w)) {
+    taps.resize(static_cast<size_t>(dst_w));
+  }
+  for (int x = 0; x < dst_w; ++x) {
+    // Maps the destination pixel centre onto source pixel centres in 16.16
+    // fixed point: (((2 * x + 1) * src_w / dst_w) - 1) * 32768.
+    const int64_t sx_fp =
+        (static_cast<int64_t>(2 * x + 1) * src_w * 32768) / dst_w - 32768;
+    int x0 = static_cast<int>(sx_fp >> 16);
+    if (x0 < 0) {
+      x0 = 0;
+    } else if (x0 > src_w - 1) {
+      x0 = src_w - 1;
+    }
+    const int x1 = x0 + 1 < src_w ? x0 + 1 : x0;
+    taps[x] = {x0, x1, static_cast<int>((sx_fp >> 8) & 0xFF)};
+  }
+  for (int y = 0; y < dst_h; ++y) {
+    const int64_t sy_fp =
+        (static_cast<int64_t>(2 * y + 1) * src_h * 32768) / dst_h - 32768;
+    int y0 = static_cast<int>(sy_fp >> 16);
+    if (y0 < 0) {
+      y0 = 0;
+    } else if (y0 > src_h - 1) {
+      y0 = src_h - 1;
+    }
+    const int y1 = y0 + 1 < src_h ? y0 + 1 : y0;
+    const int wy = static_cast<int>((sy_fp >> 8) & 0xFF);
+    const uint8_t* row0 = src + static_cast<size_t>(y0) * src_stride;
+    const uint8_t* row1 = src + static_cast<size_t>(y1) * src_stride;
+    uint8_t* out = dst + static_cast<size_t>(y) * dst_stride;
+    for (int x = 0; x < dst_w; ++x) {
+      const BilinearTap& tap = taps[x];
+      const int iw = 256 - tap.weight;
+      const int top = row0[tap.x0] * iw + row0[tap.x1] * tap.weight;
+      const int bottom = row1[tap.x0] * iw + row1[tap.x1] * tap.weight;
+      out[x] = static_cast<uint8_t>(
+          (top * (256 - wy) + bottom * wy + 32768) >> 16);
+    }
+  }
+}
+
+// Downscales I420 frames to fit within a maximum width and/or height, keeping
+// the aspect ratio. The prebuilt libwebrtc does not interpret maxWidth and
+// maxHeight on a desktop source, so the plugin applies them here. Frames that
+// already fit are returned untouched; this never upscales.
+class I420Downscaler : public RTCVideoProcessor {
+ public:
+  I420Downscaler(int max_width, int max_height)
+      : max_width_(max_width), max_height_(max_height) {}
+
+  scoped_refptr<RTCVideoFrame> Process(
+      scoped_refptr<RTCVideoFrame> frame) override {
+    if (frame.get() == nullptr) {
+      return frame;
+    }
+    const int src_width = frame->width();
+    const int src_height = frame->height();
+    const uint8_t* src_y = frame->DataY();
+    const uint8_t* src_u = frame->DataU();
+    const uint8_t* src_v = frame->DataV();
+    if (src_width < 2 || src_height < 2 || src_y == nullptr ||
+        src_u == nullptr || src_v == nullptr) {
+      return frame;
+    }
+
+    double scale = 1.0;
+    if (max_width_ > 0) {
+      scale = std::min(scale, static_cast<double>(max_width_) / src_width);
+    }
+    if (max_height_ > 0) {
+      scale = std::min(scale, static_cast<double>(max_height_) / src_height);
+    }
+    if (scale >= 1.0) {
+      return frame;
+    }
+
+    // U and V are subsampled by two in both directions, so keep both output
+    // dimensions even (and at least 2) to keep the chroma planes exact halves.
+    const int dst_width = std::max(2, static_cast<int>(src_width * scale) & ~1);
+    const int dst_height =
+        std::max(2, static_cast<int>(src_height * scale) & ~1);
+    if (dst_width >= src_width && dst_height >= src_height) {
+      return frame;
+    }
+
+    const int src_chroma_width = (src_width + 1) / 2;
+    const int src_chroma_height = (src_height + 1) / 2;
+    const int dst_chroma_width = dst_width / 2;
+    const int dst_chroma_height = dst_height / 2;
+
+    // Reuse the scratch planes between frames; only a resolution change resizes
+    // them. Every output byte written below is overwritten, so stale contents
+    // do not matter. Process() is serialized on the capture thread, and
+    // RemoveProcessor() waits for any call in flight, so sharing these members
+    // across frames is safe.
+    const size_t y_size = static_cast<size_t>(dst_width) * dst_height;
+    const size_t uv_size =
+        static_cast<size_t>(dst_chroma_width) * dst_chroma_height;
+    if (scratch_y_.size() != y_size) {
+      scratch_y_.resize(y_size);
+    }
+    if (scratch_u_.size() != uv_size || scratch_v_.size() != uv_size) {
+      scratch_u_.resize(uv_size);
+      scratch_v_.resize(uv_size);
+    }
+
+    ScalePlaneBilinear(src_y, frame->StrideY(), src_width, src_height,
+                       scratch_y_.data(), dst_width, dst_width, dst_height,
+                       taps_);
+    ScalePlaneBilinear(src_u, frame->StrideU(), src_chroma_width,
+                       src_chroma_height, scratch_u_.data(), dst_chroma_width,
+                       dst_chroma_width, dst_chroma_height, taps_);
+    ScalePlaneBilinear(src_v, frame->StrideV(), src_chroma_width,
+                       src_chroma_height, scratch_v_.data(), dst_chroma_width,
+                       dst_chroma_width, dst_chroma_height, taps_);
+
+    // RTCVideoFrame::Create() copies the planes into its own I420 buffer (it
+    // calls webrtc::I420Buffer::Copy), so the scratch buffers above can be
+    // reused for the next frame.
+    return RTCVideoFrame::Create(
+        dst_width, dst_height, scratch_y_.data(), dst_width,
+        scratch_u_.data(), dst_chroma_width, scratch_v_.data(),
+        dst_chroma_width);
+  }
+
+ private:
+  // 0 means "no limit" for that axis.
+  const int max_width_;
+  const int max_height_;
+
+  // Frame-sized scratch planes and the horizontal tap table, reused per frame
+  // to avoid a malloc/free cycle at the capture rate.
+  std::vector<uint8_t> scratch_y_;
+  std::vector<uint8_t> scratch_u_;
+  std::vector<uint8_t> scratch_v_;
+  std::vector<BilinearTap> taps_;
+};
 
 }  // namespace
 
@@ -131,6 +341,14 @@ FlutterScreenCapture::~FlutterScreenCapture() {
   // From here on libwebrtc callbacks no longer reach this object.
   observer_proxy_->Detach();
 
+  // Detach and free the downscalers while `base_` (which owns the video
+  // source registry) is still alive.
+  ReleaseScalers(true);
+
+  // The loopback capturer is a member, but stop it before the members are
+  // destroyed so its capture thread is joined before `base_` goes away.
+  StopLoopback();
+
   // Stop the capturers that are still running, so that their capture loops
   // end now. They are destroyed later, when the factory is released, and
   // that joins each capture thread.
@@ -144,6 +362,75 @@ FlutterScreenCapture::~FlutterScreenCapture() {
   }
 
   StopWorker();
+}
+
+void FlutterScreenCapture::StopLoopback() {
+  std::lock_guard<std::mutex> lock(loopback_mutex_);
+  StopLoopbackLocked();
+}
+
+void FlutterScreenCapture::StopLoopbackLocked() {
+  if (loopback_capturer_) {
+    // Stop() before destroying the capturer so a capture thread that is still
+    // reading its PCM source is joined while that source is alive; the
+    // destructors call Stop() again, which both implementations make a no-op.
+    loopback_capturer_->Stop();
+    loopback_capturer_.reset();
+  }
+  loopback_audio_source_ = nullptr;
+  loopback_video_capturer_ = nullptr;
+}
+
+void FlutterScreenCapture::ReleaseScalers(bool include_running) {
+  std::vector<ScreenShareScaler> released;
+  {
+    std::lock_guard<std::mutex> lock(scalers_mutex_);
+    auto it = scalers_.begin();
+    while (it != scalers_.end()) {
+      if (include_running || it->stopped) {
+        released.push_back(std::move(*it));
+        it = scalers_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  // Detach each processor before `released` goes out of scope and frees it.
+  for (ScreenShareScaler& scaler : released) {
+    // If the track was already disposed, RemoveVideoSourceForId() detached the
+    // processor and erased the entry, so this returns false without touching a
+    // destroyed source. Otherwise it detaches here and waits for a Process()
+    // call in flight to return. Either way the processor is now unreachable
+    // from the source and is freed when `released` goes out of scope.
+    base_->RemoveVideoProcessor(scaler.track_id, scaler.processor.get());
+  }
+}
+
+std::string FlutterScreenCapture::TakeDesktopCaptureTrackId(
+    RTCDesktopCapturer* capturer) {
+  auto it = desktop_capture_tracks_.find(capturer);
+  if (it == desktop_capture_tracks_.end()) {
+    return std::string();
+  }
+  std::string track_id = std::move(it->second);
+  desktop_capture_tracks_.erase(it);
+  return track_id;
+}
+
+void FlutterScreenCapture::NotifyDesktopCaptureEnded(
+    const std::string& track_id) {
+  // OnStop/OnError usually run on the capture thread (a track dispose can also
+  // deliver them on the platform thread), so do not report during teardown,
+  // when the event channel may already be going away. The observer proxy is
+  // detached before the channel is destroyed, so a callback still in flight
+  // finishes here before teardown continues.
+  if (track_id.empty() || closing_) {
+    return;
+  }
+  EncodableMap info;
+  info[EncodableValue("event")] = EncodableValue("onDesktopCaptureEnded");
+  info[EncodableValue("trackId")] = EncodableValue(track_id);
+  base_->event_channel()->Success(EncodableValue(info));
 }
 
 void FlutterScreenCapture::StopWorker() {
@@ -392,18 +679,48 @@ void FlutterScreenCapture::OnPaused(
     scoped_refptr<RTCDesktopCapturer> capturer) {}
 
 void FlutterScreenCapture::OnStop(scoped_refptr<RTCDesktopCapturer> capturer) {
-  if (loopback_capturer_) {
-    loopback_capturer_->Stop();
-    loopback_capturer_.reset();
-    loopback_audio_source_ = nullptr;
+  // This usually runs on the capturer's own thread; a track dispose can also
+  // deliver it on the platform thread. Only the share that owns the loopback
+  // session stops it; a newer getDisplayMedia may have replaced the session,
+  // and that replacement has a different capturer.
+  std::unique_ptr<LoopbackCapturer> stopped_loopback;
+  {
+    std::lock_guard<std::mutex> lock(loopback_mutex_);
+    if (loopback_capturer_ && loopback_video_capturer_ == capturer.get()) {
+      // Take the session out and release the lock before Stop() joins its
+      // capture thread. That join can block indefinitely while the PulseAudio
+      // sink is suspended, and holding the mutex across it would stall
+      // GetDisplayMedia() or teardown on the platform thread.
+      stopped_loopback = std::move(loopback_capturer_);
+      loopback_audio_source_ = nullptr;
+      loopback_video_capturer_ = nullptr;
+    }
+  }
+  // `stopped_loopback` is destroyed (Stop()/join) outside the lock, at the end
+  // of this function.
+
+  // Mark the downscaler of this capturer for release. The processor itself is
+  // detached and freed later on the platform thread: OnStop usually runs on the
+  // capture thread (a track dispose can deliver it on the platform thread) and
+  // the source is usually being destroyed here, so both RemoveProcessor() and a
+  // free are unsafe from this point.
+  {
+    std::lock_guard<std::mutex> lock(scalers_mutex_);
+    for (auto& scaler : scalers_) {
+      if (scaler.capturer == capturer.get()) {
+        scaler.stopped = true;
+      }
+    }
   }
 
   // The capturer is stopping, typically from its track source's destructor,
   // which is about to drop its own reference. Hand ours to the worker thread
   // so the final release, which joins the capturer's thread, happens there.
   scoped_refptr<RTCDesktopCapturer> retired;
+  std::string ended_track_id;
   {
     std::lock_guard<std::mutex> lock(capturers_mutex_);
+    ended_track_id = TakeDesktopCaptureTrackId(capturer.get());
     for (auto it = active_capturers_.begin(); it != active_capturers_.end();
          ++it) {
       if (it->get() == capturer.get()) {
@@ -418,9 +735,23 @@ void FlutterScreenCapture::OnStop(scoped_refptr<RTCDesktopCapturer> capturer) {
       ReleaseOnCurrentThread(std::move(retired));
     });
   }
+
+  // Sent outside the lock above. The mapping is gone, so an error followed by
+  // a stop still reports the end only once.
+  NotifyDesktopCaptureEnded(ended_track_id);
 }
 
 void FlutterScreenCapture::OnError(scoped_refptr<RTCDesktopCapturer> capturer) {
+  // The OS-side capture failed (for example the shared window was closed).
+  // Report it to Dart once, but leave the capturer in `active_capturers_`:
+  // OnStop is what hands it to the worker thread, and dropping our reference
+  // here could release the capturer on its own capture thread.
+  std::string ended_track_id;
+  {
+    std::lock_guard<std::mutex> lock(capturers_mutex_);
+    ended_track_id = TakeDesktopCaptureTrackId(capturer.get());
+  }
+  NotifyDesktopCaptureEnded(ended_track_id);
 }
 
 void FlutterScreenCapture::GetDesktopSourceThumbnail(
@@ -450,6 +781,11 @@ void FlutterScreenCapture::GetDesktopSourceThumbnail(
 void FlutterScreenCapture::GetDisplayMedia(
     const EncodableMap& constraints,
     std::unique_ptr<MethodResultProxy> result) {
+  // Release the downscalers of screen shares that have already stopped, so a
+  // start/stop/start loop does not accumulate processors. This runs on the
+  // platform thread, where detaching from `video_sources_` is safe.
+  ReleaseScalers(false);
+
   std::string source_id = "0";
   // DesktopType source_type = kScreen;
   double fps = 30.0;
@@ -457,6 +793,11 @@ void FlutterScreenCapture::GetDisplayMedia(
   // getDisplayMedia "cursor" video constraint. Defaults to true so behaviour is
   // unchanged when the constraint is absent — that is libwebrtc's own default.
   bool show_cursor = true;
+  // Requested upper bounds from video.mandatory, 0 meaning "not limited".
+  // libwebrtc's desktop source ignores these, so they drive a plugin-side
+  // downscaler (see I420Downscaler).
+  int max_width = 0;
+  int max_height = 0;
 
   const EncodableMap video = findMap(constraints, "video");
   if (video != EncodableMap()) {
@@ -477,6 +818,10 @@ void FlutterScreenCapture::GetDisplayMedia(
       if (frameRate != 0.0) {
         fps = frameRate;
       }
+      max_width = ClampRequestedDimension(
+          FindPositiveNumber(mandatory, "maxWidth"));
+      max_height = ClampRequestedDimension(
+          FindPositiveNumber(mandatory, "maxHeight"));
     }
     // Accept both the spec's string form ("always"/"never") and a plain bool.
     // Only an explicitly supplied constraint moves off the default, so callers
@@ -500,6 +845,7 @@ void FlutterScreenCapture::GetDisplayMedia(
   // AUDIO
 
   bool capture_audio = false;
+  std::string loopback_audio_track_id;
   {
     auto audio_it = constraints.find(EncodableValue("audio"));
     if (audio_it != constraints.end()) {
@@ -512,10 +858,16 @@ void FlutterScreenCapture::GetDisplayMedia(
   }
 
   if (capture_audio) {
+    // Serializes the session with OnStop(), which usually runs on the capture
+    // thread. The lock is held across Start() so a concurrent OnStop() cannot
+    // stop a session that is still being created. A slow Start() can delay that
+    // capturer's shutdown, but it cannot deadlock: the capture path never waits
+    // on this mutex.
+    std::lock_guard<std::mutex> loopback_lock(loopback_mutex_);
+
     // Stop any previous loopback session before starting a new one.
     if (loopback_capturer_) {
-      loopback_capturer_->Stop();
-      loopback_capturer_.reset();
+      StopLoopbackLocked();
     }
 
     // Disable all audio processing for loopback capture.  Echo cancellation,
@@ -555,15 +907,30 @@ void FlutterScreenCapture::GetDisplayMedia(
 
       stream->AddTrack(audio_track);
       base_->local_tracks_[audio_track->id().std_string()] = audio_track;
+      loopback_audio_track_id = audio_track->id().std_string();
     } else {
       // Loopback init failed or not supported — continue without audio.
-      loopback_capturer_.reset();
-      loopback_audio_source_ = nullptr;
+      StopLoopbackLocked();
       params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
     }
   } else {
     params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
   }
+
+  // The loopback session starts before the video source is known. If the video
+  // setup below fails, undo only what this call started: drop its audio track
+  // from the local registry and, when this call requested audio, stop the
+  // loopback session. A video-only call leaves an existing share's loopback
+  // untouched.
+  auto abandon_loopback = [this, capture_audio, &loopback_audio_track_id]() {
+    if (!loopback_audio_track_id.empty()) {
+      base_->RemoveMediaTrackForId(loopback_audio_track_id);
+      loopback_audio_track_id.clear();
+    }
+    if (capture_audio) {
+      StopLoopback();
+    }
+  };
 
   // VIDEO
 
@@ -601,6 +968,7 @@ void FlutterScreenCapture::GetDisplayMedia(
 #endif
 
   if (!source.get()) {
+    abandon_loopback();
     result->Error("Bad Arguments", "source not found!");
     return;
   }
@@ -609,8 +977,20 @@ void FlutterScreenCapture::GetDisplayMedia(
       base_->desktop_device_->CreateDesktopCapturer(source, show_cursor);
 
   if (!desktop_capturer.get()) {
+    abandon_loopback();
     result->Error("Bad Arguments", "CreateDesktopCapturer failed!");
     return;
+  }
+
+  if (capture_audio) {
+    std::lock_guard<std::mutex> lock(loopback_mutex_);
+    if (loopback_capturer_) {
+      // Remember which share owns the loopback session. A later
+      // getDisplayMedia replaces the session, so the replaced share's OnStop()
+      // must not stop the replacement's capture. A share without audio leaves
+      // the current owner alone.
+      loopback_video_capturer_ = desktop_capturer.get();
+    }
   }
 
   desktop_capturer->RegisterDesktopCapturerObserver(observer_proxy_);
@@ -631,6 +1011,15 @@ void FlutterScreenCapture::GetDisplayMedia(
   scoped_refptr<RTCVideoTrack> track =
       base_->factory_->CreateVideoTrack(video_source, uuid.c_str());
 
+  // Remember which track this capturer feeds, so OnStop/OnError can tell Dart
+  // that the OS-side capture ended. The raw capturer pointer is the key; see
+  // desktop_capture_tracks_.
+  {
+    std::lock_guard<std::mutex> lock(capturers_mutex_);
+    desktop_capture_tracks_[desktop_capturer.get()] =
+        track->id().std_string();
+  }
+
   EncodableList videoTracks;
   EncodableMap info;
   info[EncodableValue("id")] = EncodableValue(track->id().std_string());
@@ -644,6 +1033,22 @@ void FlutterScreenCapture::GetDisplayMedia(
 
   base_->local_tracks_[track->id().std_string()] = track;
   base_->video_sources_[track->id().std_string()] = {video_source};
+
+  // Apply the requested maxWidth/maxHeight. Whether the source actually
+  // exceeds them is only known per frame, so the processor is attached (and
+  // passes frames through when they already fit) whenever a limit was given.
+  // Registering it through the base also makes the track dispose path detach
+  // it before the source can be destroyed; see ReleaseScalers().
+  if (max_width > 0 || max_height > 0) {
+    std::shared_ptr<RTCVideoProcessor> processor =
+        std::make_shared<I420Downscaler>(max_width, max_height);
+    if (base_->AddVideoProcessor(track->id().std_string(), processor.get())) {
+      std::lock_guard<std::mutex> lock(scalers_mutex_);
+      scalers_.push_back(ScreenShareScaler{desktop_capturer.get(),
+                                           track->id().std_string(), processor,
+                                           false});
+    }
+  }
 
   base_->local_streams_[uuid] = stream;
 

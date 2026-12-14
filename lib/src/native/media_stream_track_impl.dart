@@ -11,13 +11,42 @@ import 'utils.dart';
 class MediaStreamTrackNative extends MediaStreamTrack {
   MediaStreamTrackNative(this._trackId, this._label, this._kind, this._enabled,
       this._peerConnectionId,
-      [this.settings_ = const {}]);
+      [this.settings_ = const {}]) {
+    _registerEndedListener(this);
+  }
 
   factory MediaStreamTrackNative.fromMap(
       Map<dynamic, dynamic> map, String peerConnectionId) {
     return MediaStreamTrackNative(map['id'], map['label'], map['kind'],
         map['enabled'], peerConnectionId, map['settings'] ?? {});
   }
+
+  // Native desktop capture reports that a track ended by id, so keep a way to
+  // find the wrapper the app is holding. The map is weak so it never extends a
+  // track's lifetime; dead entries are pruned on registration and notification.
+  static final Map<String, WeakReference<MediaStreamTrackNative>>
+      _endedListeners = {};
+
+  static void _registerEndedListener(MediaStreamTrackNative track) {
+    _endedListeners
+      ..removeWhere((_, reference) => reference.target == null)
+      ..[track.id] = WeakReference<MediaStreamTrackNative>(track);
+  }
+
+  /// Calls `onEnded` on the track with [trackId] and forgets it, so a repeated
+  /// native notification for the same track is ignored. Missing listeners and
+  /// tracks that are already gone are no-ops.
+  ///
+  /// This fires when the native desktop capturer stops. That includes an
+  /// app-initiated stop (`track.stop()` / `stream.dispose()`) as well as an
+  /// OS-side end such as the shared window closing, so callers must handle it
+  /// idempotently. It may not fire at all when a peer connection sender keeps
+  /// the source alive after the app disposes its stream.
+  static void notifyEnded(String trackId) {
+    final reference = _endedListeners.remove(trackId);
+    reference?.target?.onEnded?.call();
+  }
+
   final String _trackId;
   final String _label;
   final String _kind;

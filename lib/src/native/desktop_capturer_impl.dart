@@ -176,7 +176,8 @@ class DesktopCapturerNative extends DesktopCapturer {
     return response['result'] as bool;
   }
 
-  Future<Uint8List?> getThumbnail(DesktopCapturerSourceNative source) async {
+  @override
+  Future<Uint8List?> getThumbnail(DesktopCapturerSource source) async {
     final response = await WebRTC.invokeMethod(
       'getDesktopSourceThumbnail',
       <String, dynamic>{
@@ -187,9 +188,11 @@ class DesktopCapturerNative extends DesktopCapturer {
         }
       },
     );
-    if (response == null || !response is Uint8List?) {
+    if (response is! Uint8List) {
       throw Exception('getDesktopSourceThumbnail return null, something wrong');
     }
-    return response as Uint8List?;
+    // An empty result means the source has no thumbnail (yet); report it as
+    // "no thumbnail" rather than a zero-length image.
+    return response.isEmpty ? null : response;
   }
 }
