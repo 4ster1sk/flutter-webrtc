@@ -4,10 +4,12 @@
 #include "task_runner.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -244,6 +246,63 @@ class I420Downscaler : public RTCVideoProcessor {
   std::vector<uint8_t> scratch_v_;
   std::vector<BilinearTap> taps_;
 };
+
+#ifdef __linux__
+// Matches libwebrtc's DesktopCapturer::IsRunningUnderWayland(): XDG_SESSION_TYPE
+// starting with "wayland" and WAYLAND_DISPLAY set.
+bool IsRunningUnderWayland() {
+  const char* session_type = std::getenv("XDG_SESSION_TYPE");
+  if (!session_type || std::strncmp(session_type, "wayland", 7) != 0) {
+    return false;
+  }
+  const char* wayland_display = std::getenv("WAYLAND_DISPLAY");
+  return wayland_display != nullptr && wayland_display[0] != '\0';
+}
+
+// Placeholder MediaSource for Wayland xdg-desktop-portal capture when the
+// caller passes source_id == "0" without calling getDesktopSources() first.
+// Avoiding BuildDesktopSourcesList() prevents libwebrtc's
+// RTCDesktopMediaListImpl from opening a first portal dialog right before
+// CreateDesktopCapturer() opens the actual capture portal dialog.
+//
+// `source_id_` is placed as the first data member (immediately after the
+// vtable pointer) to match libwebrtc's MediaSourceImpl layout where
+// CreateDesktopCapturer reads `source.id` at offset sizeof(void*).
+class WaylandPortalMediaSource : public MediaSource {
+ public:
+  WaylandPortalMediaSource() = default;
+
+  int AddRef() const override {
+    return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+
+  int Release() const override {
+    const int count = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (count == 0) {
+      delete this;
+    }
+    return count;
+  }
+
+  string id() const override { return string(std::to_string(source_id_)); }
+
+  string name() const override { return string("Wayland Portal"); }
+
+  portable::vector<unsigned char> thumbnail() const override {
+    return portable::vector<unsigned char>();
+  }
+
+  DesktopType type() const override { return DesktopType::kScreen; }
+
+  bool UpdateThumbnail() override { return false; }
+
+ private:
+  ~WaylandPortalMediaSource() override = default;
+
+  int64_t source_id_ = 0;
+  mutable std::atomic<int> ref_count_{0};
+};
+#endif
 
 }  // namespace
 
@@ -539,6 +598,14 @@ bool FlutterScreenCapture::BuildDesktopSourcesList(const EncodableList& types,
     if (type_str == "screen") {
       desktop_type = DesktopType::kScreen;
     } else if (type_str == "window") {
+#ifdef __linux__
+      // libwebrtc's RTCDesktopMediaListImpl only sets allow_pipewire for
+      // kScreen, so requesting kWindow on Wayland returns nullptr from
+      // CreateWindowCapturer and dereferences it inside libwebrtc (SIGSEGV).
+      if (IsRunningUnderWayland()) {
+        continue;
+      }
+#endif
       desktop_type = DesktopType::kWindow;
     } else {
       publish();
@@ -943,6 +1010,12 @@ void FlutterScreenCapture::GetDisplayMedia(
   scoped_refptr<MediaSource> source = FindSource(source_id);
 
 #ifdef __linux__
+  // On Wayland, xdg-desktop-portal handles screen/window selection when the
+  // capturer starts. Creating a desktop media list first would open a second
+  // redundant portal dialog before CreateDesktopCapturer() opens the real one.
+  if (!source.get() && source_id == "0" && IsRunningUnderWayland()) {
+    source = scoped_refptr<MediaSource>(new WaylandPortalMediaSource());
+  }
   // If the caller didn't specify a source (source_id == "0"), fall back to
   // the first available screen. When a specific source_id was requested but
   // isn't in the (possibly stale) cached list, rebuild the list and retry
