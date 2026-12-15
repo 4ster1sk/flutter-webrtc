@@ -21,7 +21,9 @@ std::unique_ptr<LoopbackCapturer> CreateLoopbackCapturer(
       if (hwnd && IsWindow(hwnd)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (pid != 0) {
+        // Never capture our own process in INCLUDE mode (would echo remote
+        // call audio back to participants); fall back to EXCLUDE-self mode.
+        if (pid != 0 && pid != GetCurrentProcessId()) {
           cap->SetTargetProcessId(pid);
         }
       }
