@@ -91,7 +91,8 @@ int ClampRequestedDimension(double value) {
     return 0;
   }
   return static_cast<int>(
-      std::min(std::max(value, kMinRequestedDimension), kMaxRequestedDimension));
+      (std::min)((std::max)(value, kMinRequestedDimension),
+                 kMaxRequestedDimension));
 }
 
 // One destination column's horizontal taps, in 8-bit fixed point. Kept at
@@ -176,10 +177,10 @@ class I420Downscaler : public RTCVideoProcessor {
 
     double scale = 1.0;
     if (max_width_ > 0) {
-      scale = std::min(scale, static_cast<double>(max_width_) / src_width);
+      scale = (std::min)(scale, static_cast<double>(max_width_) / src_width);
     }
     if (max_height_ > 0) {
-      scale = std::min(scale, static_cast<double>(max_height_) / src_height);
+      scale = (std::min)(scale, static_cast<double>(max_height_) / src_height);
     }
     if (scale >= 1.0) {
       return frame;
@@ -187,9 +188,10 @@ class I420Downscaler : public RTCVideoProcessor {
 
     // U and V are subsampled by two in both directions, so keep both output
     // dimensions even (and at least 2) to keep the chroma planes exact halves.
-    const int dst_width = std::max(2, static_cast<int>(src_width * scale) & ~1);
+    const int dst_width =
+        (std::max)(2, static_cast<int>(src_width * scale) & ~1);
     const int dst_height =
-        std::max(2, static_cast<int>(src_height * scale) & ~1);
+        (std::max)(2, static_cast<int>(src_height * scale) & ~1);
     if (dst_width >= src_width && dst_height >= src_height) {
       return frame;
     }
