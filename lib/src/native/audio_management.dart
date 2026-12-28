@@ -26,6 +26,10 @@ enum MicrophoneMuteMode {
 }
 
 class NativeAudioManagement {
+  /// Selects the audio input device.
+  ///
+  /// On Android, passing an empty string `''` or `'default'` resets the input
+  /// device to the OS default input device.
   static Future<void> selectAudioInput(String deviceId) async {
     await WebRTC.invokeMethod(
       'selectAudioInput',

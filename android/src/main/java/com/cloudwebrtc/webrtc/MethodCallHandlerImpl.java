@@ -11,6 +11,7 @@ import android.hardware.Camera.CameraInfo;
 import android.media.AudioManager;
 import android.media.MediaRecorder;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.os.Build;
 import android.os.Handler;
@@ -132,6 +133,12 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   private JavaAudioDeviceModule audioDeviceModule;
 
+  @Nullable
+  private AudioDeviceCallback audioDeviceCallback;
+  private boolean audioDeviceCallbackRegistered = false;
+  @Nullable
+  private String pendingPreferredInputDeviceId;
+
   // JavaAudioDeviceModule has no mute getter, so mirror the last value set
   // via the "setMicrophoneMuted" method call.
   private boolean microphoneMuted = false;
@@ -196,6 +203,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   }
 
   void dispose() {
+    unregisterAudioDeviceCallback();
+    pendingPreferredInputDeviceId = null;
     RemoteAudioRnnoiseEngine.getInstance().shutdown();
     if (captureAudioRnnoiseProcessor != null) {
       captureAudioRnnoiseProcessor.dispose();
@@ -250,6 +259,66 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
     mPeerConnectionObservers.clear();
   }
+  private void registerAudioDeviceCallback() {
+    if (context == null
+        || Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+        || audioDeviceCallbackRegistered) {
+      return;
+    }
+    AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+    if (audioManager == null) {
+      return;
+    }
+    if (audioDeviceCallback == null) {
+      audioDeviceCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+          notifyIfSupportedInputDeviceChanged(addedDevices);
+        }
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+          if (getUserMediaImpl != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            getUserMediaImpl.handleAudioDevicesRemoved(removedDevices);
+          }
+          notifyIfSupportedInputDeviceChanged(removedDevices);
+        }
+      };
+    }
+    audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler);
+    audioDeviceCallbackRegistered = true;
+  }
+
+  private void unregisterAudioDeviceCallback() {
+    if (!audioDeviceCallbackRegistered) {
+      return;
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && context != null) {
+      AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+      if (audioManager != null && audioDeviceCallback != null) {
+        audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+      }
+    }
+    audioDeviceCallbackRegistered = false;
+  }
+
+  private void notifyIfSupportedInputDeviceChanged(@Nullable AudioDeviceInfo[] changedDevices) {
+    if (changedDevices == null) {
+      return;
+    }
+    for (AudioDeviceInfo device : changedDevices) {
+      if (AudioUtils.isSupportedAudioInputDevice(device)) {
+        ConstraintsMap params = new ConstraintsMap();
+        params.putString("event", "onDeviceChange");
+        FlutterWebRTCPlugin plugin = FlutterWebRTCPlugin.sharedSingleton;
+        if (plugin != null) {
+          plugin.sendEvent(params.toMap());
+        }
+        return;
+      }
+    }
+  }
+
   private void initialize(boolean bypassVoiceProcessing, boolean androidUseHardwareAudioProcessing, int networkIgnoreMask, boolean forceSWCodec, List<String> forceSWCodecList,
   @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate, boolean enableWARP, boolean zeroPlayoutDelay) {
     if (mFactory != null) {
@@ -391,6 +460,14 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
     getUserMediaImpl.audioDeviceModule = (JavaAudioDeviceModule) audioDeviceModule;
     getUserMediaImpl.bypassVoiceProcessing = bypassVoiceProcessing;
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      if (pendingPreferredInputDeviceId != null) {
+        getUserMediaImpl.setPreferredInputDevice(pendingPreferredInputDeviceId);
+        pendingPreferredInputDeviceId = null;
+      }
+      getUserMediaImpl.applyPreferredInputDevice();
+    }
+    registerAudioDeviceCallback();
 
     final Options options = new Options();
     options.networkIgnoreMask = networkIgnoreMask;
@@ -952,7 +1029,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       case "selectAudioInput":
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.LOLLIPOP_MR1) {
           String deviceId = call.argument("deviceId");
-          getUserMediaImpl.setPreferredInputDevice(deviceId);
+          if (getUserMediaImpl != null) {
+            getUserMediaImpl.setPreferredInputDevice(deviceId);
+          } else {
+            pendingPreferredInputDeviceId = deviceId;
+          }
           result.success(null);
         } else {
           result.notImplemented();
@@ -1179,7 +1260,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       case "setPreferredInputDevice": {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.LOLLIPOP_MR1) {
           String deviceId = call.argument("deviceId");
-          getUserMediaImpl.setPreferredInputDevice(deviceId);
+          if (getUserMediaImpl != null) {
+            getUserMediaImpl.setPreferredInputDevice(deviceId);
+          } else {
+            pendingPreferredInputDeviceId = deviceId;
+          }
           result.success(null);
         } else {
           result.notImplemented();
@@ -1887,15 +1972,23 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     } else {
       android.media.AudioManager audioManager = ((android.media.AudioManager) context
               .getSystemService(Context.AUDIO_SERVICE));
-      final AudioDeviceInfo[] devices = audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
-      for (int i = 0; i < devices.length; i++) {
-        AudioDeviceInfo device = devices[i];
-        if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC || device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET) {
+      if (audioManager != null) {
+        final AudioDeviceInfo[] devices = audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
+        List<AudioUtils.AudioInputDeviceDescriptor> descriptors = new ArrayList<>();
+        if (devices != null) {
+          for (AudioDeviceInfo device : devices) {
+            if (device != null && AudioUtils.isSupportedAudioInputDevice(device)) {
+              descriptors.add(AudioUtils.createAudioInputDeviceDescriptor(device));
+            }
+          }
+        }
+        List<AudioUtils.AudioInputDeviceEntry> entries =
+                AudioUtils.resolveAudioInputDeviceEntries(descriptors);
+        for (AudioUtils.AudioInputDeviceEntry entry : entries) {
           ConstraintsMap audio = new ConstraintsMap();
-          audio.putString("label", AudioUtils.getAudioDeviceLabel(device));
-          audio.putString("deviceId", AudioUtils.getAudioDeviceId(device));
-          audio.putString("groupId", AudioUtils.getAudioGroupId(device));
+          audio.putString("label", entry.label);
+          audio.putString("deviceId", entry.deviceId);
+          audio.putString("groupId", entry.groupId);
           audio.putString("kind", "audioinput");
           array.pushMap(audio);
         }

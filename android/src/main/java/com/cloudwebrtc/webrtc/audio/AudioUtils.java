@@ -8,6 +8,11 @@ import android.util.Log;
 
 import androidx.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 public class AudioUtils {
 
     private static final String TAG = "AudioUtils";
@@ -203,62 +208,364 @@ public class AudioUtils {
 
     }
 
+    /**
+     * Returns whether the given Android audio device type can be used as an audio input on the
+     * current SDK version. Output-only types such as {@link AudioDeviceInfo#TYPE_BUILTIN_SPEAKER}
+     * are excluded.
+     */
+    public static boolean isSupportedAudioInputDeviceType(int type) {
+        return isSupportedAudioInputDeviceType(Build.VERSION.SDK_INT, type);
+    }
+
+    /**
+     * SDK-explicit variant of {@link #isSupportedAudioInputDeviceType(int)} so that JVM tests do
+     * not depend on {@code Build.VERSION.SDK_INT}.
+     */
+    public static boolean isSupportedAudioInputDeviceType(int sdkInt, int type) {
+        if (sdkInt < Build.VERSION_CODES.M) {
+            return false;
+        }
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+                return true;
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return sdkInt >= Build.VERSION_CODES.O;
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                return sdkInt >= Build.VERSION_CODES.S;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * SDK-explicit variant that also checks whether the device is an input (source). This matters
+     * because {@code AudioDeviceCallback} delivers output devices too and USB/BLE types can be
+     * output-only.
+     */
+    public static boolean isSupportedAudioInputDevice(int sdkInt, int type, boolean isSource) {
+        return isSource && isSupportedAudioInputDeviceType(sdkInt, type);
+    }
+
+    public static boolean isSupportedAudioInputDevice(@Nullable AudioDeviceInfo device) {
+        if (device == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return false;
+        }
+        return isSupportedAudioInputDevice(
+                Build.VERSION.SDK_INT, device.getType(), device.isSource());
+    }
+
+    public static final class AudioInputDeviceDescriptor {
+        public final int type;
+        public final int id;
+        @Nullable public final String address;
+        @Nullable public final String productName;
+
+        public AudioInputDeviceDescriptor(
+                int type,
+                int id,
+                @Nullable String address,
+                @Nullable String productName) {
+            this.type = type;
+            this.id = id;
+            this.address = address;
+            this.productName = productName;
+        }
+    }
+
+    public static final class AudioInputDeviceEntry {
+        public final AudioInputDeviceDescriptor descriptor;
+        public final String deviceId;
+        public final String groupId;
+        public final String label;
+
+        public AudioInputDeviceEntry(
+                AudioInputDeviceDescriptor descriptor,
+                String deviceId,
+                String groupId,
+                String label) {
+            this.descriptor = descriptor;
+            this.deviceId = deviceId;
+            this.groupId = groupId;
+            this.label = label;
+        }
+    }
+
+    @Nullable
+    public static AudioInputDeviceDescriptor createAudioInputDeviceDescriptor(
+            @Nullable AudioDeviceInfo device) {
+        if (device == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return null;
+        }
+        return new AudioInputDeviceDescriptor(
+                device.getType(),
+                device.getId(),
+                getAudioDeviceAddress(device),
+                getAudioProductName(device));
+    }
+
+    public static String buildAudioDeviceId(
+            int type,
+            int id,
+            @Nullable String address,
+            @Nullable String productName) {
+        String trimmedAddress = trimToEmpty(address);
+        String trimmedProductName = trimToEmpty(productName);
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+                if (!trimmedAddress.isEmpty()) {
+                    return "microphone-" + trimmedAddress;
+                }
+                return "microphone-" + id;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                return "wired-headset";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                return "bluetooth";
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return "usb-headset-" + buildUsbIdSuffix(id, trimmedAddress, trimmedProductName);
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+                return "usb-device-" + buildUsbIdSuffix(id, trimmedAddress, trimmedProductName);
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+                return "usb-accessory-" + buildUsbIdSuffix(id, trimmedAddress, trimmedProductName);
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                return "ble-headset-" + buildUsbIdSuffix(id, trimmedAddress, trimmedProductName);
+            default:
+                return String.valueOf(id);
+        }
+    }
+
+    public static String buildAudioGroupId(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+                return "microphone";
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                return "wired-headset";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                return "bluetooth";
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return "usb-headset";
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+                return "usb-device";
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+                return "usb-accessory";
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                return "ble-headset";
+            default:
+                return String.valueOf(type);
+        }
+    }
+
+    public static String buildAudioGroupId(
+            int type,
+            int id,
+            @Nullable String address,
+            @Nullable String productName) {
+        return buildAudioGroupId(type);
+    }
+
+    public static String buildAudioDeviceLabel(
+            int type,
+            int id,
+            @Nullable String address,
+            @Nullable String productName) {
+        String trimmedAddress = trimToEmpty(address);
+        String trimmedProductName = trimToEmpty(productName);
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+                if (!trimmedAddress.isEmpty()) {
+                    return "Built-in Microphone (" + trimmedAddress + ")";
+                }
+                return "Built-in Microphone";
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                return "Wired Headset Microphone";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                return trimmedProductName.isEmpty() ? "Bluetooth Headset" : trimmedProductName;
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return trimmedProductName.isEmpty() ? "USB Headset Microphone" : trimmedProductName;
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+                return trimmedProductName.isEmpty() ? "USB Audio Device" : trimmedProductName;
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+                return trimmedProductName.isEmpty() ? "USB Audio Accessory" : trimmedProductName;
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                return trimmedProductName.isEmpty() ? "Bluetooth LE Headset" : trimmedProductName;
+            default:
+                return trimmedProductName.isEmpty() ? "Audio" : trimmedProductName;
+        }
+    }
+
+    /**
+     * Resolves deviceId / groupId / label for each descriptor and makes duplicate
+     * deviceIds unique by appending "#" + id to the second and later occurrences.
+     *
+     * <p>Base ids are reserved in a first pass so that a generated duplicate id (for example
+     * "usb-headset-same#31") can never steal the legitimate base id of a later device whose
+     * computed base id happens to be that string.
+     */
+    public static List<AudioInputDeviceEntry> resolveAudioInputDeviceEntries(
+            @Nullable List<AudioInputDeviceDescriptor> descriptors) {
+        List<AudioInputDeviceEntry> entries = new ArrayList<>();
+        if (descriptors == null) {
+            return entries;
+        }
+        Set<String> reservedBaseIds = new HashSet<>();
+        for (AudioInputDeviceDescriptor descriptor : descriptors) {
+            if (descriptor == null) {
+                continue;
+            }
+            reservedBaseIds.add(buildAudioDeviceId(
+                    descriptor.type,
+                    descriptor.id,
+                    descriptor.address,
+                    descriptor.productName));
+        }
+        Set<String> usedDeviceIds = new HashSet<>();
+        for (AudioInputDeviceDescriptor descriptor : descriptors) {
+            if (descriptor == null) {
+                continue;
+            }
+            String baseId = buildAudioDeviceId(
+                    descriptor.type,
+                    descriptor.id,
+                    descriptor.address,
+                    descriptor.productName);
+            String uniqueId = baseId;
+            if (usedDeviceIds.contains(baseId)) {
+                uniqueId = baseId + "#" + descriptor.id;
+                int counter = 2;
+                while (usedDeviceIds.contains(uniqueId) || reservedBaseIds.contains(uniqueId)) {
+                    uniqueId = baseId + "#" + descriptor.id + "-" + counter;
+                    counter++;
+                }
+            }
+            usedDeviceIds.add(uniqueId);
+            entries.add(new AudioInputDeviceEntry(
+                    descriptor,
+                    uniqueId,
+                    buildAudioGroupId(
+                            descriptor.type,
+                            descriptor.id,
+                            descriptor.address,
+                            descriptor.productName),
+                    buildAudioDeviceLabel(
+                            descriptor.type,
+                            descriptor.id,
+                            descriptor.address,
+                            descriptor.productName)));
+        }
+        return entries;
+    }
+
+    public static List<AudioInputDeviceEntry> resolveAudioInputDeviceEntries(
+            @Nullable AudioDeviceInfo[] devices) {
+        List<AudioInputDeviceDescriptor> descriptors = new ArrayList<>();
+        if (devices != null) {
+            for (AudioDeviceInfo device : devices) {
+                if (isSupportedAudioInputDevice(device)) {
+                    descriptors.add(createAudioInputDeviceDescriptor(device));
+                }
+            }
+        }
+        return resolveAudioInputDeviceEntries(descriptors);
+    }
+
+    private static String buildUsbIdSuffix(
+            int id,
+            String trimmedAddress,
+            String trimmedProductName) {
+        if (!trimmedAddress.isEmpty()) {
+            return trimmedAddress;
+        }
+        String sanitizedProductName = sanitizeProductNameForId(trimmedProductName);
+        if (!sanitizedProductName.isEmpty()) {
+            return sanitizedProductName;
+        }
+        return String.valueOf(id);
+    }
+
+    /**
+     * Normalizes a product name into a lowercase ASCII alphanumeric / hyphen id fragment.
+     */
+    static String sanitizeProductNameForId(@Nullable String productName) {
+        String trimmed = trimToEmpty(productName);
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder builder = new StringBuilder();
+        boolean pendingDash = false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean asciiAlphanumeric =
+                    (c >= 'a' && c <= 'z')
+                            || (c >= 'A' && c <= 'Z')
+                            || (c >= '0' && c <= '9');
+            if (asciiAlphanumeric) {
+                if (pendingDash && builder.length() > 0) {
+                    builder.append('-');
+                }
+                pendingDash = false;
+                builder.append(Character.toLowerCase(c));
+            } else if (builder.length() > 0) {
+                pendingDash = true;
+            }
+        }
+        return builder.toString();
+    }
+
+    private static String trimToEmpty(@Nullable String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    @Nullable
+    private static String getAudioDeviceAddress(@Nullable AudioDeviceInfo device) {
+        if (device == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return "";
+        }
+        String address = device.getAddress();
+        return address == null ? "" : address;
+    }
+
+    @Nullable
+    private static String getAudioProductName(@Nullable AudioDeviceInfo device) {
+        if (device == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return "";
+        }
+        CharSequence productName = device.getProductName();
+        return productName == null ? "" : productName.toString();
+    }
+
     static public String getAudioDeviceId(AudioDeviceInfo device) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return "audio-1";
-        } else {
-
-            String address = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ? "" : device.getAddress();
-            String deviceId = "" + device.getId();
-            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
-                deviceId =   "microphone-" + address;
-            }
-            if (device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET) {
-                deviceId = "wired-headset";
-            }
-            if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
-                deviceId = "bluetooth";
-            }
-            return deviceId;
         }
+        return buildAudioDeviceId(
+                device.getType(),
+                device.getId(),
+                getAudioDeviceAddress(device),
+                getAudioProductName(device));
     }
 
     static public String getAudioGroupId(AudioDeviceInfo device) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return "microphone";
-        } else {
-            String groupId = "" + device.getType();
-            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
-                groupId = "microphone";
-            }
-            if (device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET) {
-                groupId = "wired-headset";
-            }
-            if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
-                groupId = "bluetooth";
-            }
-            return groupId;
         }
+        return buildAudioGroupId(
+                device.getType(),
+                device.getId(),
+                getAudioDeviceAddress(device),
+                getAudioProductName(device));
     }
 
     static public String getAudioDeviceLabel(AudioDeviceInfo device) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return "Audio";
-        } else {
-            String address = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ? "" : device.getAddress();
-            String label = device.getProductName().toString();
-            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
-                label = "Built-in Microphone (" + address + ")";
-            }
-
-            if (device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET) {
-                label = "Wired Headset Microphone";
-            }
-
-            if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
-                label = device.getProductName().toString();
-            }
-            return label;
         }
+        return buildAudioDeviceLabel(
+                device.getType(),
+                device.getId(),
+                getAudioDeviceAddress(device),
+                getAudioProductName(device));
     }
 }
