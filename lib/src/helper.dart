@@ -131,6 +131,10 @@ class Helper {
   }
 
   /// Set audio input device for Flutter native
+  ///
+  /// On Android, passing an empty string `''` or `'default'` resets the input
+  /// device to the OS default input device.
+  ///
   /// Note: The usual practice in flutter web is to use deviceId as the
   /// `getUserMedia` parameter to get a new audio track and replace it with the
   ///  audio track in the original rtpsender.

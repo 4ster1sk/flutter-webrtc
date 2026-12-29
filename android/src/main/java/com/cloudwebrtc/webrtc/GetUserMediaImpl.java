@@ -362,7 +362,23 @@ public class GetUserMediaImpl {
     private String getSourceIdConstraint(ConstraintsMap mediaConstraints) {
         if (mediaConstraints != null
                 && mediaConstraints.hasKey("deviceId")) {
-            return mediaConstraints.getString("deviceId");
+            ObjectType deviceIdType = mediaConstraints.getType("deviceId");
+            if (deviceIdType == ObjectType.String) {
+                return mediaConstraints.getString("deviceId");
+            }
+            if (deviceIdType == ObjectType.Map) {
+                ConstraintsMap deviceIdMap = mediaConstraints.getMap("deviceId");
+                if (deviceIdMap != null) {
+                    if (deviceIdMap.hasKey("exact")
+                            && deviceIdMap.getType("exact") == ObjectType.String) {
+                        return deviceIdMap.getString("exact");
+                    }
+                    if (deviceIdMap.hasKey("ideal")
+                            && deviceIdMap.getType("ideal") == ObjectType.String) {
+                        return deviceIdMap.getString("ideal");
+                    }
+                }
+            }
         }
         if (mediaConstraints != null
                 && mediaConstraints.hasKey("optional")
@@ -500,6 +516,9 @@ public class GetUserMediaImpl {
             ConstraintsMap audioMap = constraints.getMap("audio");
             audioConstraints = MediaConstraintsUtils.parseMediaConstraints(audioMap);
             deviceId = getSourceIdConstraint(audioMap);
+            if (VERSION.SDK_INT >= VERSION_CODES.M && deviceId != null) {
+                setPreferredInputDevice(deviceId);
+            }
             Boolean rnnoiseFlag = getBooleanConstraint(audioMap, "rnnoise");
             if (rnnoiseFlag != null) {
                 useRnnoise = rnnoiseFlag;
@@ -530,6 +549,10 @@ public class GetUserMediaImpl {
 
         Log.i(TAG, "getUserMedia(audio): " + audioConstraints
                 + " rnnoise=" + useRnnoise + " inputGainDb=" + inputGainDb);
+        if (VERSION.SDK_INT >= VERSION_CODES.M) {
+            Log.i(TAG, "getUserMedia(audio): deviceId=" + deviceId
+                    + " preferredInput=" + describePreferredInput());
+        }
 
         String trackId = stateProvider.getNextTrackUUID();
         PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();
@@ -549,7 +572,8 @@ public class GetUserMediaImpl {
 
         if (deviceId == null) {
             if (VERSION.SDK_INT >= VERSION_CODES.M) {
-                deviceId = "" + getPreferredInputDevice(preferredInput);
+                String resolvedDeviceId = resolvePreferredInputDeviceId();
+                deviceId = resolvedDeviceId != null ? resolvedDeviceId : "default";
             }
         }
 
@@ -1321,33 +1345,139 @@ public class GetUserMediaImpl {
     }
 
     @RequiresApi(api = VERSION_CODES.M)
-    void setPreferredInputDevice(String deviceId) {
-        android.media.AudioManager audioManager = ((android.media.AudioManager) applicationContext.getSystemService(Context.AUDIO_SERVICE));
-        final AudioDeviceInfo[] devices = audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
-        if (devices.length > 0) {
-            for (int i = 0; i < devices.length; i++) {
-                AudioDeviceInfo device = devices[i];
-                if(deviceId.equals(AudioUtils.getAudioDeviceId(device))) {
+    private String describePreferredInput() {
+        if (preferredInput == null) {
+            return "null";
+        }
+        return "id=" + preferredInput.getId()
+                + ", type=" + preferredInput.getType()
+                + ", productName=" + preferredInput.getProductName();
+    }
+
+    @RequiresApi(api = VERSION_CODES.M)
+    void setPreferredInputDevice(@Nullable String deviceId) {
+        String trimmedDeviceId = deviceId == null ? null : deviceId.trim();
+        if (trimmedDeviceId == null
+                || trimmedDeviceId.isEmpty()
+                || "default".equalsIgnoreCase(trimmedDeviceId)) {
+            preferredInput = null;
+            if (audioDeviceModule != null) {
+                audioDeviceModule.setPreferredInputDevice(null);
+            }
+            Log.i(TAG, "setPreferredInputDevice: reset to OS default input (requested="
+                    + deviceId + ")");
+            return;
+        }
+
+        android.media.AudioManager audioManager = applicationContext == null
+                ? null
+                : ((android.media.AudioManager) applicationContext.getSystemService(Context.AUDIO_SERVICE));
+        final AudioDeviceInfo[] devices = audioManager == null
+                ? null
+                : audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
+        if (devices != null) {
+            List<AudioUtils.AudioInputDeviceDescriptor> descriptors = new ArrayList<>();
+            List<AudioDeviceInfo> candidateDevices = new ArrayList<>();
+            for (AudioDeviceInfo device : devices) {
+                if (device != null && AudioUtils.isSupportedAudioInputDevice(device)) {
+                    descriptors.add(AudioUtils.createAudioInputDeviceDescriptor(device));
+                    candidateDevices.add(device);
+                }
+            }
+            List<AudioUtils.AudioInputDeviceEntry> entries =
+                    AudioUtils.resolveAudioInputDeviceEntries(descriptors);
+            for (int i = 0; i < entries.size(); i++) {
+                AudioUtils.AudioInputDeviceEntry entry = entries.get(i);
+                AudioDeviceInfo device = candidateDevices.get(i);
+                if (trimmedDeviceId.equals(entry.deviceId)
+                        || trimmedDeviceId.equals(String.valueOf(device.getId()))) {
                     preferredInput = device;
-                    audioDeviceModule.setPreferredInputDevice(preferredInput);
+                    if (audioDeviceModule != null) {
+                        audioDeviceModule.setPreferredInputDevice(preferredInput);
+                    }
+                    Log.i(TAG, "setPreferredInputDevice: requested=" + deviceId
+                            + " applied=" + describePreferredInput());
                     return;
                 }
+            }
+        }
+
+        Log.w(TAG, "setPreferredInputDevice: input device not found: " + deviceId
+                + "; clearing preferred input");
+        preferredInput = null;
+        if (audioDeviceModule != null) {
+            audioDeviceModule.setPreferredInputDevice(null);
+        }
+    }
+
+    @RequiresApi(api = VERSION_CODES.M)
+    void applyPreferredInputDevice() {
+        if (preferredInput == null) {
+            return;
+        }
+        if (audioDeviceModule == null) {
+            Log.w(TAG, "applyPreferredInputDevice: audioDeviceModule is null; keeping preferredInput");
+            return;
+        }
+        audioDeviceModule.setPreferredInputDevice(preferredInput);
+        Log.i(TAG, "applyPreferredInputDevice: applied=" + describePreferredInput());
+    }
+
+    @RequiresApi(api = VERSION_CODES.M)
+    void handleAudioDevicesRemoved(@Nullable AudioDeviceInfo[] removedDevices) {
+        if (preferredInput == null || removedDevices == null) {
+            return;
+        }
+        for (AudioDeviceInfo removed : removedDevices) {
+            if (removed == null) {
+                continue;
+            }
+            if (removed.getId() == preferredInput.getId()
+                    && removed.getType() == preferredInput.getType()) {
+                preferredInput = null;
+                if (audioDeviceModule != null) {
+                    audioDeviceModule.setPreferredInputDevice(null);
+                }
+                Log.i(TAG, "handleAudioDevicesRemoved: cleared removed preferred input id="
+                        + removed.getId() + ", type=" + removed.getType());
+                return;
             }
         }
     }
 
     @RequiresApi(api = VERSION_CODES.M)
-    int getPreferredInputDevice(AudioDeviceInfo deviceInfo) {
-        if (deviceInfo == null) {
-            return -1;
+    @Nullable
+    String resolvePreferredInputDeviceId() {
+        if (preferredInput == null || applicationContext == null) {
+            return null;
         }
-        android.media.AudioManager audioManager = ((android.media.AudioManager) applicationContext.getSystemService(Context.AUDIO_SERVICE));
-        final AudioDeviceInfo[] devices = audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
-        for (int i = 0; i < devices.length; i++) {
-            if (devices[i].getId() == deviceInfo.getId()) {
-                return i;
+        android.media.AudioManager audioManager =
+                (android.media.AudioManager) applicationContext.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null) {
+            return null;
+        }
+        final AudioDeviceInfo[] devices =
+                audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS);
+        if (devices == null) {
+            return null;
+        }
+        List<AudioUtils.AudioInputDeviceDescriptor> descriptors = new ArrayList<>();
+        List<AudioDeviceInfo> candidateDevices = new ArrayList<>();
+        for (AudioDeviceInfo device : devices) {
+            if (device != null && AudioUtils.isSupportedAudioInputDevice(device)) {
+                descriptors.add(AudioUtils.createAudioInputDeviceDescriptor(device));
+                candidateDevices.add(device);
             }
         }
-        return -1;
+        List<AudioUtils.AudioInputDeviceEntry> entries =
+                AudioUtils.resolveAudioInputDeviceEntries(descriptors);
+        for (int i = 0; i < entries.size(); i++) {
+            AudioDeviceInfo device = candidateDevices.get(i);
+            if (device.getId() == preferredInput.getId()
+                    && device.getType() == preferredInput.getType()) {
+                return entries.get(i).deviceId;
+            }
+        }
+        return null;
     }
 }
