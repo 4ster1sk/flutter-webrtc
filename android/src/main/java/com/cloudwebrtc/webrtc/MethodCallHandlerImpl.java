@@ -273,15 +273,14 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       audioDeviceCallback = new AudioDeviceCallback() {
         @Override
         public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
-          notifyIfSupportedInputDeviceChanged(addedDevices);
+          handleAudioDevicesAdded(addedDevices);
         }
 
         @Override
         public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
-          if (getUserMediaImpl != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            getUserMediaImpl.handleAudioDevicesRemoved(removedDevices);
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            handleAudioDevicesRemoved(removedDevices);
           }
-          notifyIfSupportedInputDeviceChanged(removedDevices);
         }
       };
     }
@@ -302,7 +301,31 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     audioDeviceCallbackRegistered = false;
   }
 
-  private void notifyIfSupportedInputDeviceChanged(@Nullable AudioDeviceInfo[] changedDevices) {
+  void handleAudioDevicesAdded(@Nullable AudioDeviceInfo[] addedDevices) {
+    try {
+      notifyIfSupportedInputDeviceChanged(addedDevices);
+    } catch (RuntimeException e) {
+      Log.w(TAG, "onAudioDevicesAdded: failed to handle audio device change", e);
+    }
+  }
+
+  @RequiresApi(api = Build.VERSION_CODES.M)
+  void handleAudioDevicesRemoved(@Nullable AudioDeviceInfo[] removedDevices) {
+    try {
+      if (getUserMediaImpl != null) {
+        getUserMediaImpl.handleAudioDevicesRemoved(removedDevices);
+      }
+    } catch (RuntimeException e) {
+      Log.w(TAG, "onAudioDevicesRemoved: failed to clear removed audio input", e);
+    }
+    try {
+      notifyIfSupportedInputDeviceChanged(removedDevices);
+    } catch (RuntimeException e) {
+      Log.w(TAG, "onAudioDevicesRemoved: failed to notify audio device change", e);
+    }
+  }
+
+  void notifyIfSupportedInputDeviceChanged(@Nullable AudioDeviceInfo[] changedDevices) {
     if (changedDevices == null) {
       return;
     }

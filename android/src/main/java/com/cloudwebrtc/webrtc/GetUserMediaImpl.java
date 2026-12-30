@@ -73,6 +73,7 @@ import org.webrtc.VideoCapturer;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
 import org.webrtc.audio.JavaAudioDeviceModule;
+import org.webrtc.audio.WebRtcAudioRecordUtils;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -1361,9 +1362,7 @@ public class GetUserMediaImpl {
                 || trimmedDeviceId.isEmpty()
                 || "default".equalsIgnoreCase(trimmedDeviceId)) {
             preferredInput = null;
-            if (audioDeviceModule != null) {
-                audioDeviceModule.setPreferredInputDevice(null);
-            }
+            WebRtcAudioRecordUtils.setPreferredInputDevice(audioDeviceModule, null);
             Log.i(TAG, "setPreferredInputDevice: reset to OS default input (requested="
                     + deviceId + ")");
             return;
@@ -1392,9 +1391,8 @@ public class GetUserMediaImpl {
                 if (trimmedDeviceId.equals(entry.deviceId)
                         || trimmedDeviceId.equals(String.valueOf(device.getId()))) {
                     preferredInput = device;
-                    if (audioDeviceModule != null) {
-                        audioDeviceModule.setPreferredInputDevice(preferredInput);
-                    }
+                    WebRtcAudioRecordUtils.setPreferredInputDevice(
+                            audioDeviceModule, preferredInput);
                     Log.i(TAG, "setPreferredInputDevice: requested=" + deviceId
                             + " applied=" + describePreferredInput());
                     return;
@@ -1405,9 +1403,7 @@ public class GetUserMediaImpl {
         Log.w(TAG, "setPreferredInputDevice: input device not found: " + deviceId
                 + "; clearing preferred input");
         preferredInput = null;
-        if (audioDeviceModule != null) {
-            audioDeviceModule.setPreferredInputDevice(null);
-        }
+        WebRtcAudioRecordUtils.setPreferredInputDevice(audioDeviceModule, null);
     }
 
     @RequiresApi(api = VERSION_CODES.M)
@@ -1419,7 +1415,7 @@ public class GetUserMediaImpl {
             Log.w(TAG, "applyPreferredInputDevice: audioDeviceModule is null; keeping preferredInput");
             return;
         }
-        audioDeviceModule.setPreferredInputDevice(preferredInput);
+        WebRtcAudioRecordUtils.setPreferredInputDevice(audioDeviceModule, preferredInput);
         Log.i(TAG, "applyPreferredInputDevice: applied=" + describePreferredInput());
     }
 
@@ -1435,9 +1431,7 @@ public class GetUserMediaImpl {
             if (removed.getId() == preferredInput.getId()
                     && removed.getType() == preferredInput.getType()) {
                 preferredInput = null;
-                if (audioDeviceModule != null) {
-                    audioDeviceModule.setPreferredInputDevice(null);
-                }
+                WebRtcAudioRecordUtils.setPreferredInputDevice(audioDeviceModule, null);
                 Log.i(TAG, "handleAudioDevicesRemoved: cleared removed preferred input id="
                         + removed.getId() + ", type=" + removed.getType());
                 return;
