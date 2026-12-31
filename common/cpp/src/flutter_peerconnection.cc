@@ -367,15 +367,16 @@ void FlutterPeerConnection::CreateRTCPeerConnection(
     std::unique_ptr<MethodResultProxy> result) {
   // std::cout << " configuration = " << configurationMap.StringValue() <<
   // std::endl;
-  base_->ParseRTCConfiguration(configurationMap, base_->configuration_);
+  RTCConfiguration configuration;
+  base_->ParseRTCConfiguration(configurationMap, configuration);
   // std::cout << " constraints = " << constraintsMap.StringValue() <<
   // std::endl;
   scoped_refptr<RTCMediaConstraints> constraints =
-      base_->ParseMediaConstraints(constraintsMap);
+      base_->ParseMediaConstraints(constraintsMap, &configuration);
 
   std::string uuid = base_->GenerateUUID();
   scoped_refptr<RTCPeerConnection> pc =
-      base_->factory_->Create(base_->configuration_, constraints);
+      base_->factory_->Create(configuration, constraints);
   base_->peerconnections_[uuid] = pc;
 
   std::string event_channel = "FlutterWebRTC/peerConnectionEvent" + uuid;
@@ -396,11 +397,13 @@ void FlutterPeerConnection::RTCPeerConnectionClose(
     RTCPeerConnection* pc,
     const std::string& uuid,
     std::unique_ptr<MethodResultProxy> result) {
+  base_->OnPeerConnectionClosed(uuid);
   auto it2 = base_->peerconnections_.find(uuid);
   if (it2 != base_->peerconnections_.end()) {
     it2->second->Close();
-    base_->peerconnections_.erase(it2);
   }
+  // Also clears the disposed-id marker left by peerConnectionDispose().
+  base_->RemovePeerConnectionForId(uuid);
 
   result->Success();
 }
@@ -409,6 +412,7 @@ void FlutterPeerConnection::RTCPeerConnectionDispose(
     RTCPeerConnection* pc,
     const std::string& uuid,
     std::unique_ptr<MethodResultProxy> result) {
+  base_->OnPeerConnectionClosed(uuid);
   auto it = base_->peerconnection_observers_.find(uuid);
   if (it != base_->peerconnection_observers_.end()) {
     // Close() can still deliver OnRemoveStream callbacks. Keep the observer
@@ -418,7 +422,8 @@ void FlutterPeerConnection::RTCPeerConnectionDispose(
     base_->peerconnection_observers_.erase(it);
   }
 
-  // Leave the connection map entry for a subsequent peerConnectionClose call.
+  // The map entry stays for a subsequent peerConnectionClose call.
+  base_->MarkPeerConnectionDisposed(uuid);
   result->Success();
 }
 

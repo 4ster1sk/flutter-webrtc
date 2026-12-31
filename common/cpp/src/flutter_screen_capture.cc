@@ -1,4 +1,5 @@
 #include "flutter_screen_capture.h"
+#include "flutter_encoded_relay.h"
 #include "flutter_utf8_sanitize.h"
 
 #include "task_runner.h"
@@ -901,6 +902,13 @@ void FlutterScreenCapture::GetDisplayMedia(
     } else if (video.find(EncodableValue("cursor")) != video.end()) {
       show_cursor = findBoolean(video, "cursor");
     }
+  }
+
+  // A relay source is already a local track; no capture or loopback audio.
+  if (FlutterEncodedRelay::IsEncodedRelaySourceId(source_id)) {
+    base_->GetDisplayMediaFromEncodedRelay(source_id, constraints,
+                                           std::move(result));
+    return;
   }
 
   std::string uuid = base_->GenerateUUID();

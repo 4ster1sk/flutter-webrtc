@@ -27,6 +27,10 @@ class RTCPeerConnectionNative extends RTCPeerConnection {
   // private:
   final String _peerConnectionId;
   StreamSubscription<dynamic>? _eventSubscription;
+
+  /// The native id of this connection. Used by APIs that operate on a
+  /// receiver or sender through its peer connection.
+  String get peerConnectionId => _peerConnectionId;
   final _localStreams = <MediaStream>[];
   final _remoteStreams = <MediaStream>[];
   final _dataChannels = <RTCDataChannelNative>[];

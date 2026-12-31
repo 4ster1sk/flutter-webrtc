@@ -15,9 +15,31 @@ set(CMAKE_CXX_STANDARD 17)
 
 add_definitions(-DRTC_DESKTOP_DEVICE)
 
+# The encoded relay needs the patched libwebrtc API (receiver encoded-frame
+# observer, encoded video frame, passthrough encoder). The patched libwebrtc
+# release is only published for linux x64 (see libwebrtc_version.ini), so the
+# option defaults to ON only on that arch; other archs compile the relay as a
+# stub. third_party/CMakeLists.txt is included above and
+# libwebrtc_resolve_paths() sets LIBWEBRTC_ARCH in this directory scope
+# (include() does not open a new scope).
+if(LIBWEBRTC_ARCH STREQUAL "x64")
+  set(_flutter_webrtc_relay_default ON)
+else()
+  set(_flutter_webrtc_relay_default OFF)
+endif()
+option(FLUTTER_WEBRTC_ENCODED_RELAY
+  "Enable the encoded relay (requires the patched libwebrtc, linux x64 only)"
+  ${_flutter_webrtc_relay_default})
+if(FLUTTER_WEBRTC_ENCODED_RELAY AND NOT LIBWEBRTC_ARCH STREQUAL "x64")
+  message(FATAL_ERROR
+    "flutter_webrtc: the encoded relay requires the patched libwebrtc, "
+    "which is only built for linux x64")
+endif()
+
 add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_data_channel.cc"
   "../common/cpp/src/flutter_data_packet_cryptor.cc"
+  "../common/cpp/src/flutter_encoded_relay.cc"
   "../common/cpp/src/flutter_frame_cryptor.cc"
   "../common/cpp/src/flutter_media_stream.cc"
   "../common/cpp/src/flutter_utf8_sanitize.cc"
@@ -43,7 +65,7 @@ include_directories(
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/flutter/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/svpng"
 )
 
@@ -51,16 +73,19 @@ apply_standard_settings(${PLUGIN_NAME})
 set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
+if(FLUTTER_WEBRTC_ENCODED_RELAY)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_WEBRTC_ENCODED_RELAY)
+endif()
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
 )
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
 
 # GCC 14+ (and notably GCC 16) tightened transitive header inclusion, so the
-# bundled libwebrtc headers (e.g. third_party/libwebrtc/include/rtc_types.h)
+# bundled libwebrtc headers (e.g. ${LIBWEBRTC_DIR}/include/rtc_types.h)
 # now fail to compile because they use fixed-width integer types such as
 # uint32_t without including <cstdint>. Force-include <cstdint> for every
 # translation unit of this target so those headers build under strict
@@ -150,13 +175,13 @@ if(EXISTS "${MV_RNNOISE_ROOT}/Cargo.toml")
 endif()
 
 
-target_link_libraries(${PLUGIN_NAME} PRIVATE 
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+target_link_libraries(${PLUGIN_NAME} PRIVATE
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
 )
 
 # List of absolute paths to libraries that should be bundled with the plugin
 set(flutter_webrtc_bundled_libraries
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
   PARENT_SCOPE
 )
 

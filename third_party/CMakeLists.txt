@@ -1,100 +1,35 @@
-include(ExternalProject)
-
+# Downloads the prebuilt libwebrtc release selected by libwebrtc_version.ini.
+#
+# The manifest can pin a different release per target OS; see
+# libwebrtc_version.cmake. The Linux x64 encoded-relay override uses a
+# versioned archive and extraction directory so bumping the manifest cannot
+# reuse an older tree; targets on the common upstream release keep the legacy
+# paths.
 # Flutter adds plugins to example builds through .plugin_symlinks. Windows
 # CMake refuses to extract archives through that symlink path, so resolve the
 # real third_party directory before downloading or extracting libwebrtc.
-get_filename_component(LIBWEBRTC_THIRD_PARTY_DIR "${CMAKE_CURRENT_LIST_DIR}" REALPATH)
+get_filename_component(LIBWEBRTC_THIRD_PARTY_DIR
+  "${CMAKE_CURRENT_LIST_DIR}" REALPATH)
 
-# Load binary version + download URL template from libwebrtc_version.ini so
-# bumping the prebuilt release does not require editing CMake.
-set(LIBWEBRTC_VERSION_INI "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc_version.ini")
-if(NOT EXISTS "${LIBWEBRTC_VERSION_INI}")
-  message(FATAL_ERROR "libwebrtc: missing version manifest at ${LIBWEBRTC_VERSION_INI}")
-endif()
+include("${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc_version.cmake")
 
-set(LIBWEBRTC_BINARY_VERSION "")
-set(LIBWEBRTC_DOWNLOAD_URL_BASE "")
-file(STRINGS "${LIBWEBRTC_VERSION_INI}" _libwebrtc_ini_lines)
-foreach(_line IN LISTS _libwebrtc_ini_lines)
-  string(STRIP "${_line}" _line)
-  # Skip blanks, comments (# or ;) and section headers ([name]).
-  if(_line STREQUAL "" OR _line MATCHES "^[#;]" OR _line MATCHES "^\\[.*\\]$")
-    continue()
-  endif()
-  if(NOT _line MATCHES "^([^=]+)=(.*)$")
-    continue()
-  endif()
-  string(STRIP "${CMAKE_MATCH_1}" _key)
-  string(STRIP "${CMAKE_MATCH_2}" _value)
-  if(_key STREQUAL "binary_version")
-    set(LIBWEBRTC_BINARY_VERSION "${_value}")
-  elseif(_key STREQUAL "download_url")
-    set(LIBWEBRTC_DOWNLOAD_URL_BASE "${_value}")
-  endif()
-endforeach()
+# Resolve the release for this target. This also runs when the archive is
+# already present, so an invalid manifest fails early.
+libwebrtc_resolve_paths("${LIBWEBRTC_THIRD_PARTY_DIR}")
 
-if(LIBWEBRTC_BINARY_VERSION STREQUAL "" OR LIBWEBRTC_DOWNLOAD_URL_BASE STREQUAL "")
-  message(FATAL_ERROR "libwebrtc: ${LIBWEBRTC_VERSION_INI} must define binary_version and download_url")
-endif()
-
-# Strip any trailing slashes so we control the separator when composing the URL.
-string(REGEX REPLACE "/+$" "" LIBWEBRTC_DOWNLOAD_URL_BASE "${LIBWEBRTC_DOWNLOAD_URL_BASE}")
-
-# Resolve OS field for the release asset name (win / linux)
-if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-  set(LIBWEBRTC_OS "win")
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(LIBWEBRTC_OS "linux")
-else()
-  message(FATAL_ERROR "libwebrtc: unsupported target OS '${CMAKE_SYSTEM_NAME}'")
-endif()
-
-# Resolve arch field for the release asset name (x64 / arm64)
-if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-  # Visual Studio generator exposes the selected arch via CMAKE_GENERATOR_PLATFORM
-  string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" _libwebrtc_plat)
-  if(_libwebrtc_plat STREQUAL "arm64")
-    set(LIBWEBRTC_ARCH "arm64")
-  elseif(_libwebrtc_plat STREQUAL "x64" OR _libwebrtc_plat STREQUAL "")
-    # Empty platform usually means Ninja/default x64 host build
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-      set(LIBWEBRTC_ARCH "x64")
-    else()
-      message(FATAL_ERROR "libwebrtc: 32-bit Windows is not supported")
-    endif()
-  else()
-    message(FATAL_ERROR "libwebrtc: unsupported Windows arch '${CMAKE_GENERATOR_PLATFORM}'")
-  endif()
-else()
-  # Flutter Linux / eLinux pass the target as e.g. linux-x64 or linux-arm64
-  if(DEFINED FLUTTER_TARGET_PLATFORM AND FLUTTER_TARGET_PLATFORM MATCHES "arm64")
-    set(LIBWEBRTC_ARCH "arm64")
-  elseif(DEFINED FLUTTER_TARGET_PLATFORM AND FLUTTER_TARGET_PLATFORM MATCHES "x64")
-    set(LIBWEBRTC_ARCH "x64")
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    set(LIBWEBRTC_ARCH "arm64")
-  else()
-    set(LIBWEBRTC_ARCH "x64")
-  endif()
-endif()
-
-set(LIBWEBRTC_ASSET "libwebrtc-${LIBWEBRTC_OS}-${LIBWEBRTC_ARCH}-release")
-set(ZIPFILE "${LIBWEBRTC_THIRD_PARTY_DIR}/downloads/${LIBWEBRTC_ASSET}.zip")
-
-# Final URL = <base>/<binary_version>/<asset>.zip
-set(DOWNLOAD_URL "${LIBWEBRTC_DOWNLOAD_URL_BASE}/${LIBWEBRTC_BINARY_VERSION}/${LIBWEBRTC_ASSET}.zip")
+message(STATUS
+  "libwebrtc: ${LIBWEBRTC_BINARY_VERSION} (${LIBWEBRTC_ASSET}) -> ${LIBWEBRTC_DIR}")
 
 function(_libwebrtc_extract_and_normalize zip_path dest_dir)
-  # Extract into an isolated staging dir so we can normalize the top-level
-  # layout regardless of what folder name the archive uses (e.g.
-  # libwebrtc-linux-x64-release/ vs. libwebrtc/ vs. files at the root).
-  set(_staging "${dest_dir}/.libwebrtc_extract")
+  # Extract into an isolated staging dir so the archive's top-level layout does
+  # not matter (libwebrtc-linux-x64-release/, libwebrtc/, or files at the root).
+  set(_staging "${dest_dir}.extract")
   file(REMOVE_RECURSE "${_staging}")
   file(MAKE_DIRECTORY "${_staging}")
   file(ARCHIVE_EXTRACT INPUT "${zip_path}" DESTINATION "${_staging}")
 
-  if(EXISTS "${dest_dir}/libwebrtc")
-    file(REMOVE_RECURSE "${dest_dir}/libwebrtc")
+  if(EXISTS "${dest_dir}")
+    file(REMOVE_RECURSE "${dest_dir}")
   endif()
 
   file(GLOB _entries "${_staging}/*")
@@ -103,39 +38,76 @@ function(_libwebrtc_extract_and_normalize zip_path dest_dir)
   if(_entry_count EQUAL 1)
     list(GET _entries 0 _only)
     if(IS_DIRECTORY "${_only}")
-      file(RENAME "${_only}" "${dest_dir}/libwebrtc")
+      file(RENAME "${_only}" "${dest_dir}")
       set(_promoted TRUE)
     endif()
   endif()
   if(NOT _promoted)
-    # Archive root holds the files directly — wrap them in libwebrtc/.
-    file(MAKE_DIRECTORY "${dest_dir}/libwebrtc")
+    # The archive root holds the files directly, so create the target and move
+    # every entry into it.
+    file(MAKE_DIRECTORY "${dest_dir}")
     foreach(_entry IN LISTS _entries)
       get_filename_component(_name "${_entry}" NAME)
-      file(RENAME "${_entry}" "${dest_dir}/libwebrtc/${_name}")
+      file(RENAME "${_entry}" "${dest_dir}/${_name}")
     endforeach()
   endif()
 
   file(REMOVE_RECURSE "${_staging}")
 endfunction()
 
-if(NOT EXISTS "${ZIPFILE}")
-  message(NOTICE "download: ${DOWNLOAD_URL}")
+function(_libwebrtc_download)
+  message(STATUS "libwebrtc: download ${LIBWEBRTC_DOWNLOAD_URL}")
   file(MAKE_DIRECTORY "${LIBWEBRTC_THIRD_PARTY_DIR}/downloads")
-  file(DOWNLOAD "${DOWNLOAD_URL}"
-      ${ZIPFILE}
-      STATUS download_status
-      LOG download_log)
 
-  if(NOT download_status EQUAL 0)
-    message(FATAL_ERROR "Failed to download dependency: ${download_log}")
+  set(_args
+    DOWNLOAD "${LIBWEBRTC_DOWNLOAD_URL}" "${LIBWEBRTC_ZIPFILE}"
+    STATUS _status
+    LOG _log)
+  if(NOT LIBWEBRTC_SHA256 STREQUAL "")
+    list(APPEND _args EXPECTED_HASH "SHA256=${LIBWEBRTC_SHA256}")
   endif()
 
-  _libwebrtc_extract_and_normalize("${ZIPFILE}" "${LIBWEBRTC_THIRD_PARTY_DIR}")
+  file(${_args})
+  list(GET _status 0 _code)
+  if(NOT _code EQUAL 0)
+    # Do not leave a partial or hash-mismatched archive behind.
+    file(REMOVE "${LIBWEBRTC_ZIPFILE}")
+    list(GET _status 1 _error)
+    message(FATAL_ERROR "libwebrtc: download failed: ${_error}\n${_log}")
+  endif()
+endfunction()
+
+function(_libwebrtc_verify_cached_zip)
+  if(LIBWEBRTC_SHA256 STREQUAL "")
+    return()
+  endif()
+  file(SHA256 "${LIBWEBRTC_ZIPFILE}" _actual)
+  if(_actual STREQUAL LIBWEBRTC_SHA256)
+    return()
+  endif()
+  message(WARNING
+    "libwebrtc: cached ${LIBWEBRTC_ZIPFILE} has SHA-256 ${_actual}, "
+    "expected ${LIBWEBRTC_SHA256}; downloading it again")
+  file(REMOVE "${LIBWEBRTC_ZIPFILE}")
+  file(REMOVE_RECURSE "${LIBWEBRTC_DIR}")
+endfunction()
+
+if(EXISTS "${LIBWEBRTC_ZIPFILE}")
+  _libwebrtc_verify_cached_zip()
+endif()
+
+if(NOT EXISTS "${LIBWEBRTC_ZIPFILE}")
+  _libwebrtc_download()
+endif()
+
+if(NOT EXISTS "${LIBWEBRTC_DIR}")
+  message(STATUS "libwebrtc: extract ${LIBWEBRTC_ZIPFILE}")
+  _libwebrtc_extract_and_normalize("${LIBWEBRTC_ZIPFILE}" "${LIBWEBRTC_DIR}")
 else()
-  if(NOT EXISTS "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc")
-    message(NOTICE "libwebrtc directory does not exist after extraction.")
-    _libwebrtc_extract_and_normalize("${ZIPFILE}" "${LIBWEBRTC_THIRD_PARTY_DIR}")
-  endif()
-  message(TRACE "libwebrtc already downloaded.")
+  message(TRACE "libwebrtc: using existing ${LIBWEBRTC_DIR}")
+endif()
+
+if(NOT EXISTS "${LIBWEBRTC_DIR}")
+  message(FATAL_ERROR
+    "libwebrtc: extraction did not produce ${LIBWEBRTC_DIR}")
 endif()

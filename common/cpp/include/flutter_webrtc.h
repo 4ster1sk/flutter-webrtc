@@ -5,6 +5,7 @@
 
 #include "flutter_data_channel.h"
 #include "flutter_data_packet_cryptor.h"
+#include "flutter_encoded_relay.h"
 #include "flutter_frame_cryptor.h"
 #include "flutter_media_stream.h"
 #include "flutter_peerconnection.h"
@@ -34,13 +35,22 @@ class FlutterWebRTC : public FlutterWebRTCBase,
                       public FlutterScreenCapture,
                       public FlutterDataChannel,
                       public FlutterFrameCryptor,
-                      public FlutterDataPacketCryptor {
+                      public FlutterDataPacketCryptor,
+                      public FlutterEncodedRelay {
  public:
   FlutterWebRTC(FlutterWebRTCPlugin* plugin);
   virtual ~FlutterWebRTC();
 
   void HandleMethodCall(const MethodCallProxy& method_call,
                         std::unique_ptr<MethodResultProxy> result);
+
+  void GetDisplayMediaFromEncodedRelay(
+      const std::string& source_id,
+      const EncodableMap& constraints,
+      std::unique_ptr<MethodResultProxy> result) override;
+
+  void OnPeerConnectionClosed(
+      const std::string& peer_connection_id) override;
 
  private:
   void initLoggerCallback(RTCLoggingSeverity severity);

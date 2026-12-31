@@ -1,6 +1,16 @@
 
 # Changelog
 
+[Unreleased]
+
+* feat(linux/x64): add the encoded relay API (`EncodedRelay`) for OBS WHIP
+  input. It forwards H.264 video and Opus audio from an `RTCRtpReceiver`
+  without decoding or re-encoding, exposes the relay source through
+  `getDisplayMedia` (`whip-relay:<id>`), and supports relay events, stats,
+  key-frame requests, and the opt-in receiver preview decode toggle. Other
+  targets report unsupported. `initialize()` now accepts raw `fieldTrials` on
+  Windows/Linux desktop.
+
 [1.7.0] - 2026-11-27
 
 * feat: forward the selected candidate pair change on native platforms, with usernameFragment on ICE candidates (#2292)

@@ -73,6 +73,12 @@ bool FlutterFrameCapturer::SaveFrame() {
     return false;
   }
 
+#if defined(FLUTTER_WEBRTC_ENCODED_RELAY)
+  if (frame_->is_encoded()) {
+    return false;
+  }
+#endif
+
   int width = frame_->width();
   int height = frame_->height();
   const int bytes_per_pixel = 4;

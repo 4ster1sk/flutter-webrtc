@@ -2,6 +2,7 @@
 #include "task_runner.h"
 
 #include <memory>
+#include <mutex>
 
 #if defined(_WIN32)
 #include <flutter_messenger.h>
@@ -145,21 +146,33 @@ class EventChannelProxyImpl : public EventChannelProxy {
 #endif
      auto handler = std::make_unique<
          flutter::StreamHandlerFunctions<EncodableValue>>(
-         [&](const EncodableValue* arguments,
-             std::unique_ptr<flutter::EventSink<EncodableValue>>&& events)
+         [this](const EncodableValue* arguments,
+                std::unique_ptr<flutter::EventSink<EncodableValue>>&& events)
              -> std::unique_ptr<flutter::StreamHandlerError<EncodableValue>> {
-           sink_ = std::move(events);
-           std::weak_ptr<EventSink> weak_sink = sink_;
-           for (auto& event : event_queue_) {
-            PostEvent(event);
+           std::list<EncodableValue> pending;
+           std::shared_ptr<EventSink> sink;
+           {
+             std::lock_guard<std::mutex> lock(mutex_);
+             sink_ = std::move(events);
+             on_listen_called_ = true;
+             pending.swap(event_queue_);
+             sink = sink_;
            }
-           event_queue_.clear();
-           on_listen_called_ = true;
+           if (sink) {
+             for (const auto& event : pending) {
+               PostEventWithSink(sink, event);
+             }
+           }
            return nullptr;
          },
-         [&](const EncodableValue* arguments)
+         [this](const EncodableValue* arguments)
              -> std::unique_ptr<flutter::StreamHandlerError<EncodableValue>> {
-           on_listen_called_ = false;
+           std::shared_ptr<EventSink> old_sink;
+           {
+             std::lock_guard<std::mutex> lock(mutex_);
+             on_listen_called_ = false;
+             old_sink.swap(sink_);
+           }
            return nullptr;
          });
  
@@ -191,31 +204,46 @@ class EventChannelProxyImpl : public EventChannelProxy {
    }
 
    void Success(const EncodableValue& event, bool cache_event = true) override {
-     if (on_listen_called_) {
-       PostEvent(event);
-     } else {
-       if (cache_event) {
-         event_queue_.push_back(event);
+     std::shared_ptr<EventSink> sink;
+     {
+       std::lock_guard<std::mutex> lock(mutex_);
+       if (on_listen_called_ && sink_) {
+         sink = sink_;
+       } else {
+         if (cache_event) {
+           if (event_queue_.size() >= kMaxCachedEvents) {
+             event_queue_.pop_front();
+           }
+           event_queue_.push_back(event);
+         }
+         return;
        }
      }
+     PostEventWithSink(sink, event);
    }
 
-   void PostEvent(const EncodableValue& event) {
-     if(task_runner_) {
-      std::weak_ptr<EventSink> weak_sink = sink_;
+   void PostEventWithSink(const std::shared_ptr<EventSink>& sink,
+                          const EncodableValue& event) {
+     if (!sink) {
+       return;
+     }
+     if (task_runner_) {
+       std::weak_ptr<EventSink> weak_sink = sink;
        task_runner_->EnqueueTask([weak_sink, event]() {
-        auto sink = weak_sink.lock();
-        if (sink) {
-          sink->Success(event);
-        }
-      });
+         auto locked_sink = weak_sink.lock();
+         if (locked_sink) {
+           locked_sink->Success(event);
+         }
+       });
      } else {
-      sink_->Success(event);
+       sink->Success(event);
      }
    }
  
   private:
+   static constexpr size_t kMaxCachedEvents = 256;
    std::unique_ptr<EventChannel> channel_;
+   std::mutex mutex_;
    std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> sink_;
    std::list<EncodableValue> event_queue_;
    bool on_listen_called_ = false;

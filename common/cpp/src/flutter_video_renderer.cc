@@ -32,9 +32,23 @@ const FlutterDesktopPixelBuffer* FlutterVideoRenderer::CopyPixelBuffer(
       pixel_buffer_->height = frame_->height();
     }
 
-    frame_->ConvertToARGB(RTCVideoFrame::Type::kABGR, rgb_buffer_.get(), 0,
-                          static_cast<int>(pixel_buffer_->width),
-                          static_cast<int>(pixel_buffer_->height));
+#if defined(FLUTTER_WEBRTC_ENCODED_RELAY)
+    // Encoded relay frames carry Annex B bytes, not pixels, so they cannot be
+    // converted to ARGB.
+    if (frame_->is_encoded()) {
+      mutex_.unlock();
+      return nullptr;
+    }
+#endif
+
+    const int converted = frame_->ConvertToARGB(
+        RTCVideoFrame::Type::kABGR, rgb_buffer_.get(), 0,
+        static_cast<int>(pixel_buffer_->width),
+        static_cast<int>(pixel_buffer_->height));
+    if (converted < 0) {
+      mutex_.unlock();
+      return nullptr;
+    }
 
     pixel_buffer_->buffer = rgb_buffer_.get();
     mutex_.unlock();
@@ -45,6 +59,12 @@ const FlutterDesktopPixelBuffer* FlutterVideoRenderer::CopyPixelBuffer(
 }
 
 void FlutterVideoRenderer::OnFrame(scoped_refptr<RTCVideoFrame> frame) {
+#if defined(FLUTTER_WEBRTC_ENCODED_RELAY)
+  // Encoded frames must not reach the texture: passthrough has no preview.
+  if (frame.get() == nullptr || frame->is_encoded()) {
+    return;
+  }
+#endif
   if (!first_frame_rendered) {
     EncodableMap params;
     params[EncodableValue("event")] = "didFirstFrameRendered";
@@ -142,6 +162,23 @@ void FlutterVideoRendererManager::VideoRendererSetSrcObject(
     const std::string& stream_id,
     const std::string& owner_tag,
     const std::string& track_id) {
+  // A WHIP offer can omit the msid attribute, which leaves the streams of an
+  // onTrack event empty. When only a track id is given, look the track up
+  // directly so a renderer can still show that remote track.
+  if (stream_id.empty() && !track_id.empty()) {
+    auto it = renderers_.find(texture_id);
+    if (it != renderers_.end()) {
+      it->second->media_stream_id.clear();
+      scoped_refptr<RTCMediaTrack> track = base_->MediaTrackForId(track_id);
+      if (track.get() && track->kind().std_string() == "video") {
+        it->second->SetVideoTrack(static_cast<RTCVideoTrack*>(track.get()));
+      } else {
+        it->second->SetVideoTrack(nullptr);
+      }
+    }
+    return;
+  }
+
   scoped_refptr<RTCMediaStream> stream =
       base_->MediaStreamForId(stream_id, owner_tag);
 
@@ -164,6 +201,7 @@ void FlutterVideoRendererManager::VideoRendererSetSrcObject(
         renderer->media_stream_id = stream_id;
       }
     } else {
+      renderer->media_stream_id.clear();
       renderer->SetVideoTrack(nullptr);
     }
   }

@@ -6,6 +6,11 @@ if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
   cmake_policy(SET CMP0135 NEW)
 endif()
 
+# Mark the embedded target so libwebrtc_resolve_paths keeps the common
+# upstream release even when flutter-elinux does not pass
+# FLUTTER_TARGET_PLATFORM=elinux-*.
+set(FLUTTER_WEBRTC_ELINUX TRUE)
+
 # Add the libwebrtc dependency
 include("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/CMakeLists.txt")
 
@@ -20,6 +25,7 @@ add_definitions(-DFLUTTER_ELINUX)
 add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_data_channel.cc"
   "../common/cpp/src/flutter_data_packet_cryptor.cc"
+  "../common/cpp/src/flutter_encoded_relay.cc"
   "../common/cpp/src/flutter_frame_cryptor.cc"
   "../common/cpp/src/flutter_frame_capturer.cc"
   "../common/cpp/src/flutter_media_stream.cc"
@@ -30,6 +36,10 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_common.cc"
+  # FlutterWebRTCBase always instantiates RemoteAudioRnnoiseEngine; without
+  # HAVE_MV_RNNOISE the file compiles to its no-op fallback, but it still has
+  # to be compiled or the plugin does not link.
+  "../common/cpp/src/remote_audio_rnnoise_engine.cc"
   "../linux/loopback_capturer_factory.cc"
   "flutter_webrtc_plugin.cc"
 )
@@ -37,7 +47,7 @@ add_library(${PLUGIN_NAME} SHARED
 include_directories(
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/svpng"
 )
 
@@ -48,17 +58,17 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
 )
 target_link_libraries(${PLUGIN_NAME} PRIVATE 
   flutter
   flutter_wrapper_plugin
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
 )
 
 # List of absolute paths to libraries that should be bundled with the plugin
 set(flutter_webrtc_bundled_libraries
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
   PARENT_SCOPE
 )
 

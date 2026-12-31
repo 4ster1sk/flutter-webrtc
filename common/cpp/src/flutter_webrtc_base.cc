@@ -5,6 +5,7 @@
 #include "remote_audio_rnnoise_engine.h"
 
 #include <algorithm>
+#include <iostream>
 #include <vector>
 
 #include "helper.h"
@@ -54,8 +55,9 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
   }
 }
 
-void FlutterWebRTCBase::EnsureWebRTCInitialized(bool enable_warp,
-                                                bool zero_playout_delay) {
+void FlutterWebRTCBase::EnsureWebRTCInitialized(
+    bool enable_warp, bool zero_playout_delay,
+    const std::vector<std::string>& extra_field_trials) {
   if (webrtc_initialized_) {
     return;
   }
@@ -77,6 +79,16 @@ void FlutterWebRTCBase::EnsureWebRTCInitialized(bool enable_warp,
   if (zero_playout_delay) {
     field_trials.push_back(FieldTrial(kFieldTrialForcePlayoutDelayKey,
                                       kFieldTrialZeroPlayoutDelayValue));
+  }
+  // `fieldTrials` carries raw "Group/params/" strings for groups that have no
+  // named option; libwebrtc's own parser reports the entries it cannot parse.
+  for (const std::string& trial : extra_field_trials) {
+    if (trial.empty()) {
+      std::cerr << "[initialize] ignoring an empty field trial entry"
+                << std::endl;
+      continue;
+    }
+    field_trials.push_back(trial);
   }
 
   if (field_trials.empty()) {
@@ -110,6 +122,10 @@ std::string FlutterWebRTCBase::GenerateUUID() {
 
 RTCPeerConnection* FlutterWebRTCBase::PeerConnectionForId(
     const std::string& id) {
+  if (disposed_peer_connections_.count(id) != 0) {
+    return nullptr;
+  }
+
   auto it = peerconnections_.find(id);
 
   if (it != peerconnections_.end())
@@ -118,7 +134,25 @@ RTCPeerConnection* FlutterWebRTCBase::PeerConnectionForId(
   return nullptr;
 }
 
+void FlutterWebRTCBase::MarkPeerConnectionDisposed(const std::string& id) {
+  if (disposed_peer_connections_.count(id) != 0) {
+    return;
+  }
+  // Bound the set for callers that dispose without a following close. Drop the
+  // matching peer connection entry with the oldest id so it cannot resolve
+  // again through PeerConnectionForId().
+  constexpr size_t kMaxDisposedPeerConnections = 256;
+  while (disposed_peer_connections_.size() >=
+         kMaxDisposedPeerConnections) {
+    auto oldest = disposed_peer_connections_.begin();
+    peerconnections_.erase(*oldest);
+    disposed_peer_connections_.erase(oldest);
+  }
+  disposed_peer_connections_.insert(id);
+}
+
 void FlutterWebRTCBase::RemovePeerConnectionForId(const std::string& id) {
+  disposed_peer_connections_.erase(id);
   auto it = peerconnections_.find(id);
   if (it != peerconnections_.end())
     peerconnections_.erase(it);
@@ -249,7 +283,8 @@ bool FlutterWebRTCBase::ParseConstraints(const EncodableMap& constraints,
 void FlutterWebRTCBase::ParseConstraints(
     const EncodableMap& src,
     scoped_refptr<RTCMediaConstraints> mediaConstraints,
-    ParseConstraintType type /*= kMandatory*/) {
+    ParseConstraintType type /*= kMandatory*/,
+    RTCConfiguration* configuration /*= nullptr*/) {
   for (auto kv : src) {
     EncodableValue k = kv.first;
     EncodableValue v = kv.second;
@@ -272,8 +307,9 @@ void FlutterWebRTCBase::ParseConstraints(
       mediaConstraints->AddMandatoryConstraint(key.c_str(), value.c_str());
     } else {
       mediaConstraints->AddOptionalConstraint(key.c_str(), value.c_str());
-      if (key == "DtlsSrtpKeyAgreement") {
-        configuration_.srtp_type = GetValue<bool>(v)
+      if (key == "DtlsSrtpKeyAgreement" && configuration != nullptr &&
+          TypeIs<bool>(v)) {
+        configuration->srtp_type = GetValue<bool>(v)
                                        ? MediaSecurityType::kDTLS_SRTP
                                        : MediaSecurityType::kSDES_SRTP;
       }
@@ -282,14 +318,15 @@ void FlutterWebRTCBase::ParseConstraints(
 }
 
 scoped_refptr<RTCMediaConstraints> FlutterWebRTCBase::ParseMediaConstraints(
-    const EncodableMap& constraints) {
+    const EncodableMap& constraints,
+    RTCConfiguration* configuration) {
   scoped_refptr<RTCMediaConstraints> media_constraints =
       RTCMediaConstraints::Create();
 
   if (constraints.find(EncodableValue("mandatory")) != constraints.end()) {
     auto it = constraints.find(EncodableValue("mandatory"));
     const EncodableMap mandatory = GetValue<EncodableMap>(it->second);
-    ParseConstraints(mandatory, media_constraints, kMandatory);
+    ParseConstraints(mandatory, media_constraints, kMandatory, configuration);
   } else {
     // Log.d(TAG, "mandatory constraints are not a map");
   }
@@ -299,12 +336,12 @@ scoped_refptr<RTCMediaConstraints> FlutterWebRTCBase::ParseMediaConstraints(
     const EncodableValue optional = it->second;
     if (TypeIs<EncodableMap>(optional)) {
       ParseConstraints(GetValue<EncodableMap>(optional), media_constraints,
-                       kOptional);
+                       kOptional, configuration);
     } else if (TypeIs<EncodableList>(optional)) {
       const EncodableList list = GetValue<EncodableList>(optional);
       for (size_t i = 0; i < list.size(); i++) {
         ParseConstraints(GetValue<EncodableMap>(list[i]), media_constraints,
-                         kOptional);
+                         kOptional, configuration);
       }
     }
   } else {
@@ -316,51 +353,73 @@ scoped_refptr<RTCMediaConstraints> FlutterWebRTCBase::ParseMediaConstraints(
 
 bool FlutterWebRTCBase::CreateIceServers(const EncodableList& iceServersArray,
                                          IceServer* ice_servers) {
-  size_t size = iceServersArray.size();
-  for (size_t i = 0; i < size; i++) {
-    IceServer& ice_server = ice_servers[i];
-    EncodableMap iceServerMap = GetValue<EncodableMap>(iceServersArray[i]);
-
-    if (iceServerMap.find(EncodableValue("username")) != iceServerMap.end()) {
-      ice_server.username = GetValue<std::string>(
-          iceServerMap.find(EncodableValue("username"))->second);
+  size_t index = 0;
+  auto add_server = [&](const std::string& uri,
+                        const std::string& username,
+                        const std::string& password) {
+    if (index >= kMaxIceServerSize || uri.empty()) {
+      return;
     }
-    if (iceServerMap.find(EncodableValue("credential")) != iceServerMap.end()) {
-      ice_server.password = GetValue<std::string>(
-          iceServerMap.find(EncodableValue("credential"))->second);
-    }
+    IceServer& ice_server = ice_servers[index++];
+    ice_server.uri = uri;
+    ice_server.username = username;
+    ice_server.password = password;
+  };
 
-    auto it = iceServerMap.find(EncodableValue("url"));
+  for (const auto& entry : iceServersArray) {
+    if (index >= kMaxIceServerSize) {
+      break;
+    }
+    if (!TypeIs<EncodableMap>(entry)) {
+      continue;
+    }
+    const EncodableMap iceServerMap = GetValue<EncodableMap>(entry);
+
+    std::string username;
+    std::string password;
+    auto it = iceServerMap.find(EncodableValue("username"));
     if (it != iceServerMap.end() && TypeIs<std::string>(it->second)) {
-      ice_server.uri = GetValue<std::string>(it->second);
+      username = GetValue<std::string>(it->second);
     }
-    it = iceServerMap.find(EncodableValue("urls"));
-    if (it != iceServerMap.end()) {
-      if (TypeIs<std::string>(it->second)) {
-        ice_server.uri = GetValue<std::string>(it->second);
-      }
-      if (TypeIs<EncodableList>(it->second)) {
-        const EncodableList urls = GetValue<EncodableList>(it->second);
-        for (auto url : urls) {
-          if (TypeIs<EncodableMap>(url)) {
-            const EncodableMap map = GetValue<EncodableMap>(url);
-            std::string value;
-            auto it2 = map.find(EncodableValue("url"));
-            if (it2 != map.end()) {
-              ice_server.uri = GetValue<std::string>(it2->second);
+    it = iceServerMap.find(EncodableValue("credential"));
+    if (it != iceServerMap.end() && TypeIs<std::string>(it->second)) {
+      password = GetValue<std::string>(it->second);
+    }
+
+    auto url_it = iceServerMap.find(EncodableValue("url"));
+    if (url_it != iceServerMap.end() && TypeIs<std::string>(url_it->second)) {
+      add_server(GetValue<std::string>(url_it->second), username, password);
+    }
+    auto urls_it = iceServerMap.find(EncodableValue("urls"));
+    if (urls_it != iceServerMap.end()) {
+      if (TypeIs<std::string>(urls_it->second)) {
+        add_server(GetValue<std::string>(urls_it->second), username, password);
+      } else if (TypeIs<EncodableList>(urls_it->second)) {
+        const EncodableList urls = GetValue<EncodableList>(urls_it->second);
+        for (const auto& url : urls) {
+          if (index >= kMaxIceServerSize) {
+            break;
+          }
+          if (TypeIs<std::string>(url)) {
+            add_server(GetValue<std::string>(url), username, password);
+          } else if (TypeIs<EncodableMap>(url)) {
+            const EncodableMap url_map = GetValue<EncodableMap>(url);
+            auto it2 = url_map.find(EncodableValue("url"));
+            if (it2 != url_map.end() && TypeIs<std::string>(it2->second)) {
+              add_server(GetValue<std::string>(it2->second), username,
+                         password);
             }
-          } else if (TypeIs<std::string>(url)) {
-            ice_server.uri = GetValue<std::string>(url);
           }
         }
       }
     }
   }
-  return size > 0;
+  return index > 0;
 }
 
 bool FlutterWebRTCBase::ParseRTCConfiguration(const EncodableMap& map,
                                               RTCConfiguration& conf) {
+  conf = RTCConfiguration{};
   // Enable SNAP (SCTP INIT in SDP), part of WARP.
   // see https://www.ietf.org/archive/id/draft-hancke-tsvwg-snap-00.html
   if (warp_enabled_) {
@@ -503,6 +562,16 @@ libwebrtc::scoped_refptr<libwebrtc::KeyProvider> FlutterWebRTCBase::GetKeyProvid
     return it->second;
   }
   return nullptr;
+}
+
+void FlutterWebRTCBase::GetDisplayMediaFromEncodedRelay(
+    const std::string& source_id,
+    const EncodableMap& constraints,
+    std::unique_ptr<MethodResultProxy> result) {
+  (void)source_id;
+  (void)constraints;
+  result->Error("GetDisplayMediaFailed",
+                "Encoded relay is not supported by this build");
 }
 
 }  // namespace flutter_webrtc_plugin

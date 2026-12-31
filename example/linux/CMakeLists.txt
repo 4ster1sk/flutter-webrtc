@@ -83,12 +83,14 @@ target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 # the headers match how the plugin was built.
 set(FLUTTER_WEBRTC_DIR
   "${CMAKE_SOURCE_DIR}/flutter/ephemeral/.plugin_symlinks/flutter_webrtc")
+include("${FLUTTER_WEBRTC_DIR}/third_party/libwebrtc_version.cmake")
+libwebrtc_resolve_paths("${FLUTTER_WEBRTC_DIR}/third_party")
 target_include_directories(${BINARY_NAME} PRIVATE
   "${CMAKE_SOURCE_DIR}/../cpp"
   "${FLUTTER_WEBRTC_DIR}/linux/flutter/include")
 target_compile_definitions(${BINARY_NAME} PRIVATE RTC_DESKTOP_DEVICE)
 target_link_libraries(${BINARY_NAME} PRIVATE
-  "${FLUTTER_WEBRTC_DIR}/third_party/libwebrtc/lib/libwebrtc.so")
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so")
 # The libwebrtc headers use uint32_t and friends without including <cstdint>;
 # see the same workaround in the plugin's linux/CMakeLists.txt.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

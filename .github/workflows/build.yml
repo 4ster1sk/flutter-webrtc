@@ -51,6 +51,25 @@ jobs:
           test "$(echo "$versions" | wc -l)" -eq 4
           test "$(echo "$versions" | sort -u | wc -l)" -eq 1
 
+  cpp-unit-tests:
+    name: C++ Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v2
+      # test/unit/cpp covers the parts of the C++ layer that compile without
+      # libwebrtc or the Flutter embedder, so it runs without the SDK download.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libgtest-dev
+      - name: Configure
+        run: cmake -S test/unit/cpp -B build/cpp-tests -G Ninja
+      - name: Build
+        run: cmake --build build/cpp-tests
+      - name: Test
+        run: ctest --test-dir build/cpp-tests --output-on-failure
+
   build-for-android:
     name: Build for Flutter Android
     runs-on: ubuntu-latest

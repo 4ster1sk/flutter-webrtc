@@ -34,6 +34,11 @@ target_compile_definitions(${BINARY_NAME} PRIVATE RTC_DESKTOP_DEVICE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(${BINARY_NAME} PRIVATE -include cstdint)
 endif()
+set(FLUTTER_WEBRTC_DIR
+  "${CMAKE_SOURCE_DIR}/flutter/ephemeral/.plugin_symlinks/flutter_webrtc")
+set(FLUTTER_WEBRTC_ELINUX TRUE)
+include("${FLUTTER_WEBRTC_DIR}/third_party/libwebrtc_version.cmake")
+libwebrtc_resolve_paths("${FLUTTER_WEBRTC_DIR}/third_party")
 target_link_libraries(${BINARY_NAME} PRIVATE
-  "${CMAKE_SOURCE_DIR}/flutter/ephemeral/.plugin_symlinks/flutter_webrtc/third_party/libwebrtc/lib/libwebrtc.so")
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so")
 add_dependencies(${BINARY_NAME} flutter_assemble)

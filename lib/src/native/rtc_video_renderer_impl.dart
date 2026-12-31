@@ -16,6 +16,7 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
   int? _textureId;
   bool _disposed = false;
   MediaStream? _srcObject;
+  String? _trackId;
   StreamSubscription<dynamic>? _eventSubscription;
 
   @override
@@ -58,6 +59,7 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
     }
     if (textureId == null) throw 'Call initialize before setting the stream';
     _srcObject = stream;
+    _trackId = null;
     WebRTC.invokeMethod('videoRendererSetSrcObject', <String, dynamic>{
       'textureId': textureId,
       'streamId': stream?.id ?? '',
@@ -71,12 +73,18 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
     }, test: (e) => e is PlatformException);
   }
 
+  /// A WHIP offer can omit the msid attribute, and then the `onTrack`
+  /// event carries no stream. In that case pass `stream: null` together
+  /// with the remote `trackId`: the track is looked up by id directly and
+  /// rendered without a stream.
   Future<void> setSrcObject({MediaStream? stream, String? trackId}) async {
     if (_disposed) {
       throw 'Can\'t set srcObject: The RTCVideoRenderer is disposed';
     }
     if (_textureId == null) throw 'Call initialize before setting the stream';
     _srcObject = stream;
+    _trackId =
+        (trackId == null || trackId.isEmpty || trackId == '0') ? null : trackId;
     var oldTextureId = _textureId;
     try {
       await WebRTC.invokeMethod('videoRendererSetSrcObject', <String, dynamic>{
@@ -85,7 +93,7 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
         'ownerTag': stream?.ownerTag ?? '',
         'trackId': trackId ?? '0'
       });
-      value = (stream == null)
+      value = (stream == null && _trackId == null)
           ? RTCVideoValue.empty
           : value.copyWith(renderVideo: renderVideo);
     } on PlatformException catch (e) {
@@ -143,7 +151,8 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
   }
 
   @override
-  bool get renderVideo => _textureId != null && _srcObject != null;
+  bool get renderVideo =>
+      _textureId != null && (_srcObject != null || _trackId != null);
 
   @override
   bool get muted => _srcObject?.getAudioTracks()[0].muted ?? true;

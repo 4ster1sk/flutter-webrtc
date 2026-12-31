@@ -18,7 +18,8 @@ FlutterWebRTC::FlutterWebRTC(FlutterWebRTCPlugin* plugin)
       FlutterScreenCapture::FlutterScreenCapture(this),
       FlutterDataChannel::FlutterDataChannel(this),
       FlutterFrameCryptor::FlutterFrameCryptor(this),
-      FlutterDataPacketCryptor::FlutterDataPacketCryptor(this) {}
+      FlutterDataPacketCryptor::FlutterDataPacketCryptor(this),
+      FlutterEncodedRelay::FlutterEncodedRelay(this) {}
 
 FlutterWebRTC::~FlutterWebRTC() {}
 
@@ -37,8 +38,15 @@ void FlutterWebRTC::HandleMethodCall(
     // The field trials `enableWARP` and `zeroPlayoutDelay` turn on are read
     // when the peer connection factory is created, so the factory is built
     // here rather than in the constructor.
+    std::vector<std::string> extra_field_trials;
+    for (const EncodableValue& entry : findList(options, "fieldTrials")) {
+      if (TypeIs<std::string>(entry)) {
+        extra_field_trials.push_back(GetValue<std::string>(entry));
+      }
+    }
     EnsureWebRTCInitialized(findBoolean(options, "enableWARP"),
-                            findBoolean(options, "zeroPlayoutDelay"));
+                            findBoolean(options, "zeroPlayoutDelay"),
+                            extra_field_trials);
     result->Success();
     return;
   }
@@ -1401,7 +1409,11 @@ void FlutterWebRTC::HandleMethodCall(
       initLoggerCallback(severity);
     }
   } else {
-    if (HandleFrameCryptorMethodCall(method_call, std::move(result), &result)) {
+    if (HandleEncodedRelayMethodCall(method_call, std::move(result),
+                                     &result)) {
+      return;
+    } else if (HandleFrameCryptorMethodCall(method_call, std::move(result),
+                                            &result)) {
       return;
     } else if (HandleDataPacketCryptorMethodCall(method_call, std::move(result),
                                                  &result)) {
@@ -1410,6 +1422,20 @@ void FlutterWebRTC::HandleMethodCall(
       result->NotImplemented();
     }
   }
+}
+
+void FlutterWebRTC::GetDisplayMediaFromEncodedRelay(
+    const std::string& source_id,
+    const EncodableMap& constraints,
+    std::unique_ptr<MethodResultProxy> result) {
+  FlutterEncodedRelay::GetDisplayMediaFromEncodedRelay(
+      source_id, constraints, std::move(result));
+}
+
+void FlutterWebRTC::OnPeerConnectionClosed(
+    const std::string& peer_connection_id) {
+  FlutterEncodedRelay::DisposeEncodedRelaysForPeerConnection(
+      peer_connection_id);
 }
 
 void FlutterWebRTC::initLoggerCallback(RTCLoggingSeverity severity) {

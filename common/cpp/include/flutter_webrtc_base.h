@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <vector>
 
 #include "libwebrtc.h"
@@ -34,6 +35,7 @@ class FlutterVideoRenderer;
 class FlutterRTCDataChannelObserver;
 class FlutterPeerConnectionObserver;
 class RemoteAudioRnnoiseEngine;
+class FlutterEncodedRelay;
 
 class FlutterWebRTCBase {
  public:
@@ -44,6 +46,7 @@ class FlutterWebRTCBase {
   friend class FlutterPeerConnectionObserver;
   friend class FlutterScreenCapture;
   friend class FlutterFrameCryptor;
+  friend class FlutterEncodedRelay;
   friend class FlutterDataPacketCryptor;
   enum ParseConstraintType { kMandatory, kOptional };
 
@@ -57,8 +60,11 @@ class FlutterWebRTCBase {
   // it is needed, applying the process global field trials that the
   // `initialize()` options ask for. Field trials are read when the factory is
   // created, so only the first call decides them; later calls are no-ops.
-  void EnsureWebRTCInitialized(bool enable_warp = false,
-                               bool zero_playout_delay = false);
+  // `extra_field_trials` carries raw trial strings ("Key/params/" form) from
+  // the `fieldTrials` initialize() option, appended after the named options.
+  void EnsureWebRTCInitialized(
+      bool enable_warp = false, bool zero_playout_delay = false,
+      const std::vector<std::string>& extra_field_trials = std::vector<std::string>());
 
   virtual scoped_refptr<RTCAudioProcessing> audio_processing() {
     EnsureWebRTCInitialized();
@@ -94,6 +100,11 @@ class FlutterWebRTCBase {
 
   RTCPeerConnection* PeerConnectionForId(const std::string& id);
 
+  // `peerConnectionDispose` keeps the map entry for a later
+  // `peerConnectionClose`, but the native connection is already released:
+  // disposed ids resolve to nullptr, which the handlers report as an error.
+  void MarkPeerConnectionDisposed(const std::string& id);
+
   void RemovePeerConnectionForId(const std::string& id);
 
   void RemoveMediaTrackForId(const std::string& id);
@@ -113,7 +124,8 @@ class FlutterWebRTCBase {
                         RTCConfiguration* configuration);
 
   scoped_refptr<RTCMediaConstraints> ParseMediaConstraints(
-      const EncodableMap& constraints);
+      const EncodableMap& constraints,
+      RTCConfiguration* configuration = nullptr);
 
   bool ParseRTCConfiguration(const EncodableMap& map,
                              RTCConfiguration& configuration);
@@ -135,6 +147,19 @@ class FlutterWebRTCBase {
   libwebrtc::scoped_refptr<libwebrtc::KeyProvider> GetKeyProviderForId(
       const std::string& keyProviderId);
 
+  // Handles a getDisplayMedia request whose source id names an encoded relay
+  // ("whip-relay:<id>"). The desktop builds override this through
+  // FlutterEncodedRelay; the default reports that the feature is unavailable.
+  virtual void GetDisplayMediaFromEncodedRelay(
+      const std::string& source_id,
+      const EncodableMap& constraints,
+      std::unique_ptr<MethodResultProxy> result);
+
+  // Called before a peer connection is closed or disposed, so per-connection
+  // state such as encoded relays can be torn down while the connection still
+  // exists.
+  virtual void OnPeerConnectionClosed(const std::string& peer_connection_id) {}
+
   RemoteAudioRnnoiseEngine* remote_audio_rnnoise() {
     return remote_audio_rnnoise_.get();
   }
@@ -142,7 +167,8 @@ class FlutterWebRTCBase {
  private:
   void ParseConstraints(const EncodableMap& src,
                         scoped_refptr<RTCMediaConstraints> mediaConstraints,
-                        ParseConstraintType type = kMandatory);
+                        ParseConstraintType type = kMandatory,
+                        RTCConfiguration* configuration = nullptr);
 
   bool CreateIceServers(const EncodableList& iceServersArray,
                         IceServer* ice_servers);
@@ -165,10 +191,11 @@ class FlutterWebRTCBase {
   scoped_refptr<RTCVideoDevice> video_device_;
   scoped_refptr<RTCDesktopDevice> desktop_device_;
   scoped_refptr<RTCAudioProcessing> audio_processing_;
-  RTCConfiguration configuration_;
 
   std::map<std::string, scoped_refptr<libwebrtc::KeyProvider>> key_providers_;
   std::map<std::string, scoped_refptr<RTCPeerConnection>> peerconnections_;
+  // Ids whose peer connection was disposed (see MarkPeerConnectionDisposed()).
+  std::set<std::string> disposed_peer_connections_;
   std::map<std::string, scoped_refptr<RTCMediaStream>> local_streams_;
   std::map<std::string, scoped_refptr<RTCMediaTrack>> local_tracks_;
   std::map<std::string, scoped_refptr<RTCVideoCapturer>> video_capturers_;

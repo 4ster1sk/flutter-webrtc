@@ -88,6 +88,16 @@ class WebRTC {
   ///                     for low latency scenarios on reliable networks. Like
   ///                     `enableWARP` it is a field trial, so it has to be set
   ///                     before the first peer connection is created.
+  ///
+  /// "fieldTrials": (Windows/Linux desktop only) a list of raw field trial
+  ///                strings in the "Group/Param:value,..." form libwebrtc
+  ///                parses, for experiments that have no named option here (for
+  ///                example "WebRTC-CongestionWindow/DropFrame:false/"). Like
+  ///                the options above they are process global, so they have to
+  ///                be set before the first peer connection is created. Entries
+  ///                libwebrtc cannot parse are reported by its own parser and
+  ///                otherwise ignored. Mobile and web implementations ignore
+  ///                this option.
   static Future<void> initialize({Map<String, dynamic>? options}) async {
     if (!initialized) {
       await _channel.invokeMethod<void>('initialize', <String, dynamic>{
