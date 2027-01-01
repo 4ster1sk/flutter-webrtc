@@ -1,11 +1,27 @@
+import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 
@@ -175,6 +191,147 @@ abstract class BuildMvRnnoiseAndroidTask extends DefaultTask {
     }
 }
 
+// Replaces only org/webrtc/audio/WebRtcAudioRecord (and its inner classes) inside
+// the webrtc-sdk AAR's classes.jar. All native .so libraries and other Java
+// classes from the original AAR are copied unchanged. The patched class is
+// compiled from android/src/main/java/org/webrtc/audio/WebRtcAudioRecord.java.
+@CacheableTask
+abstract class PatchWebRtcAudioRecordAarTask extends DefaultTask {
+    private static final String REMOVED_CLASS_NAME = 'org/webrtc/audio/WebRtcAudioRecord.class'
+    private static final String REMOVED_CLASS_PREFIX = 'org/webrtc/audio/WebRtcAudioRecord$'
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NONE)
+    abstract ConfigurableFileCollection getInputAar()
+
+    @OutputFile
+    abstract RegularFileProperty getOutputAar()
+
+    @TaskAction
+    void patch() {
+        def aarFiles = inputAar.files.findAll { it.name.endsWith(".aar") }
+        if (aarFiles.size() != 1) {
+            throw new GradleException(
+                "patchWebRtcAudioRecordAar: expected exactly one webrtc-sdk AAR, got " +
+                    aarFiles.collect { it.name })
+        }
+        File input = aarFiles.first()
+        File output = outputAar.get().asFile
+        output.parentFile.mkdirs()
+        File temp = new File(output.parentFile, output.name + ".tmp")
+        if (temp.exists()) {
+            temp.delete()
+        }
+
+        boolean sawClassesJar = false
+        int copiedEntries = 0
+        ZipFile zip = new ZipFile(input)
+        ZipOutputStream zout = null
+        try {
+            zout = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(temp)))
+            for (ZipEntry entry : zip.entries()) {
+                String name = entry.name
+                byte[] data = null
+                if (!entry.isDirectory()) {
+                    data = zip.getInputStream(entry).withCloseable { it.bytes }
+                }
+                if (name == "classes.jar") {
+                    sawClassesJar = true
+                    data = patchClassesJar(data)
+                }
+                ZipEntry newEntry = newZipEntry(name, entry, data)
+                zout.putNextEntry(newEntry)
+                if (data != null) {
+                    zout.write(data)
+                }
+                zout.closeEntry()
+                copiedEntries++
+            }
+        } finally {
+            if (zout != null) {
+                zout.close()
+            }
+            zip.close()
+        }
+
+        if (!sawClassesJar) {
+            temp.delete()
+            throw new GradleException(
+                "patchWebRtcAudioRecordAar: classes.jar not found in " + input.name)
+        }
+        Files.move(
+            temp.toPath(),
+            output.toPath(),
+            StandardCopyOption.REPLACE_EXISTING
+        )
+        logger.info(
+            "patchWebRtcAudioRecordAar: wrote ${output.name} from ${input.name} " +
+                "(${copiedEntries} AAR entries)")
+    }
+
+    private static byte[] patchClassesJar(byte[] jarBytes) {
+        ByteArrayOutputStream result = new ByteArrayOutputStream(jarBytes.length)
+        int removed = 0
+        new ZipInputStream(new ByteArrayInputStream(jarBytes)).withCloseable { zin ->
+            new ZipOutputStream(result).withCloseable { zout ->
+                ZipEntry entry
+                while ((entry = zin.nextEntry) != null) {
+                    String name = entry.name
+                    if (name == REMOVED_CLASS_NAME || name.startsWith(REMOVED_CLASS_PREFIX)) {
+                        removed++
+                        zin.closeEntry()
+                        continue
+                    }
+                    byte[] data = null
+                    if (!entry.isDirectory()) {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream()
+                        byte[] buffer = new byte[8192]
+                        int read
+                        while ((read = zin.read(buffer)) != -1) {
+                            bos.write(buffer, 0, read)
+                        }
+                        data = bos.toByteArray()
+                    }
+                    ZipEntry newEntry = newZipEntry(name, entry, data)
+                    zout.putNextEntry(newEntry)
+                    if (data != null) {
+                        zout.write(data)
+                    }
+                    zout.closeEntry()
+                    zin.closeEntry()
+                }
+            }
+        }
+        if (removed == 0) {
+            throw new GradleException(
+                "patchWebRtcAudioRecordAar: no WebRtcAudioRecord classes found in classes.jar")
+        }
+        return result.toByteArray()
+    }
+
+    // Do not copy crc/size/compressedSize/method from a DEFLATED source entry:
+    // recompressing with a different zlib can change the compressed size and
+    // make ZipOutputStream reject it. Recompute metadata only for STORED entries.
+    private static ZipEntry newZipEntry(String name, ZipEntry source, byte[] data) {
+        ZipEntry newEntry = new ZipEntry(name)
+        if (source != null && source.time != -1) {
+            newEntry.time = source.time
+        }
+        if (source != null && source.method == ZipEntry.STORED) {
+            long size = data != null ? data.length : 0
+            CRC32 crc = new CRC32()
+            if (data != null) {
+                crc.update(data)
+            }
+            newEntry.method = ZipEntry.STORED
+            newEntry.size = size
+            newEntry.compressedSize = size
+            newEntry.crc = crc.value
+        }
+        return newEntry
+    }
+}
+
 def mvRnnoiseRoot = new File(projectDir.parentFile, "common/rust/rnnoise_bridge")
 def mvRnnoiseJniLibsDir = layout.buildDirectory.dir("generated/mvRnnoiseJniLibs")
 def mvRnnoiseTargetDir = layout.buildDirectory.dir("mv_rnnoise_android_target")
@@ -192,8 +349,40 @@ tasks.register("buildMvRnnoiseAndroid", BuildMvRnnoiseAndroidTask) {
     ndkDirectory.set(project.provider { android.ndkDirectory })
 }
 
+
+def webrtcSdkGroup = 'io.github.webrtc-sdk'
+def webrtcSdkModule = 'android'
+def webrtcSdkVersion = '150.7871.09'
+
+// Other plugins (e.g. livekit_client) also declare io.github.webrtc-sdk:android
+// directly. Exclude that module from application runtime classpaths so only the
+// patched AAR shipped by this plugin is packaged; compile classpaths and library
+// modules keep the original AAR for plugins that compile against org.webrtc.
+rootProject.allprojects { p ->
+    p.plugins.withId('com.android.application') {
+        p.configurations.configureEach { c ->
+            if (c.name.endsWith('RuntimeClasspath')) {
+                c.exclude(group: webrtcSdkGroup, module: webrtcSdkModule)
+            }
+        }
+    }
+}
+
+// Original webrtc-sdk AAR, resolved only for the patch task below.
+def webrtcSdkOriginal = configurations.create("webrtcSdkOriginal")
+def patchedWebRtcAarFile = layout.buildDirectory.file(
+    "patched-webrtc/webrtc-sdk-${webrtcSdkVersion}-patched.aar")
+def patchWebRtcAudioRecordAar = tasks.register(
+    "patchWebRtcAudioRecordAar", PatchWebRtcAudioRecordAarTask) {
+    inputAar.from(webrtcSdkOriginal)
+    outputAar.set(patchedWebRtcAarFile)
+}
+def patchedWebRtcAarFiles = files(patchedWebRtcAarFile.get().asFile)
+patchedWebRtcAarFiles.builtBy(patchWebRtcAudioRecordAar)
+
 tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn("buildMvRnnoiseAndroid")
+    dependsOn("patchWebRtcAudioRecordAar")
 }
 
 // Configure the Kotlin JVM target. The compilerOptions DSL requires KGP 1.9+ or
@@ -213,7 +402,8 @@ if (kotlinExt?.hasProperty('compilerOptions')) {
 }
 
 dependencies {
-    implementation 'io.github.webrtc-sdk:android:150.7871.09'
+    add('webrtcSdkOriginal', "${webrtcSdkGroup}:${webrtcSdkModule}:${webrtcSdkVersion}@aar")
+    implementation patchedWebRtcAarFiles
     implementation 'com.github.davidliu:audioswitch:039a35aefab7747c557242fa216c9ea11743b604'
     implementation 'androidx.annotation:annotation:1.1.0'
     testImplementation 'junit:junit:4.13.2'

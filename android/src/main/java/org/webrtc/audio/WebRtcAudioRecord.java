@@ -1,0 +1,1278 @@
+/*
+ *  Copyright (c) 2015 The WebRTC project authors. All Rights Reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree. An additional intellectual property rights grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+package org.webrtc.audio;
+
+import android.annotation.TargetApi;
+import android.content.Context;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.AudioRecordingConfiguration;
+import android.media.AudioTimestamp;
+import android.media.MediaRecorder.AudioSource;
+import android.os.Build;
+import android.os.Process;
+import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
+import java.lang.System;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.webrtc.CalledByNative;
+import org.webrtc.Logging;
+import org.webrtc.ThreadUtils;
+import org.webrtc.audio.JavaAudioDeviceModule.AudioBufferCallback;
+import org.webrtc.audio.JavaAudioDeviceModule.AudioRecordErrorCallback;
+import org.webrtc.audio.JavaAudioDeviceModule.AudioRecordStartErrorCode;
+import org.webrtc.audio.JavaAudioDeviceModule.AudioRecordStateCallback;
+import org.webrtc.audio.JavaAudioDeviceModule.SamplesReadyCallback;
+
+class WebRtcAudioRecord {
+  private static final String TAG = "WebRtcAudioRecordExternal";
+
+  // Requested size of each recorded buffer provided to the client.
+  private static final int CALLBACK_BUFFER_SIZE_MS = 10;
+
+  // Average number of callbacks per second.
+  private static final int BUFFERS_PER_SECOND = 1000 / CALLBACK_BUFFER_SIZE_MS;
+
+  // We ask for a native buffer size of BUFFER_SIZE_FACTOR * (minimum required
+  // buffer size). The extra space is allocated to guard against glitches under
+  // high load.
+  private static final int BUFFER_SIZE_FACTOR = 2;
+
+  // The AudioRecordJavaThread is allowed to wait for successful call to join()
+  // but the wait times out afther this amount of time.
+  private static final long AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS = 2000;
+
+  public static final int DEFAULT_AUDIO_SOURCE = AudioSource.VOICE_COMMUNICATION;
+
+  // Default audio data format is PCM 16 bit per sample.
+  // Guaranteed to be supported by all devices.
+  public static final int DEFAULT_AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
+
+  // Indicates AudioRecord has started recording audio.
+  private static final int AUDIO_RECORD_START = 0;
+
+  // Indicates AudioRecord has stopped recording audio.
+  private static final int AUDIO_RECORD_STOP = 1;
+
+  // Time to wait before checking recording status after start has been called. Tests have
+  // shown that the result can sometimes be invalid (our own status might be missing) if we check
+  // directly after start.
+  private static final int CHECK_REC_STATUS_DELAY_MS = 100;
+
+  private final Context context;
+  private final AudioManager audioManager;
+  private final int audioSource;
+  private final int audioFormat;
+  private int channelCount;
+  private int sampleRate;
+
+  private int expectedChannelCount;
+  private int expectedSampleRate;
+
+  private long nativeAudioRecord;
+
+  private final WebRtcAudioEffects effects = new WebRtcAudioEffects();
+
+  private @Nullable ByteBuffer byteBuffer;
+
+  private final Object audioRecordStateLock = new Object();
+  private boolean useAudioRecord = true;
+  private volatile @Nullable AudioRecord audioRecord;
+
+  private final Object audioThreadStateLock = new Object();
+  private @Nullable AudioRecordThread audioThread;
+  private @Nullable AudioDeviceInfo preferredDevice;
+
+  private final ScheduledExecutorService executor;
+  private @Nullable ScheduledFuture<String> future;
+
+  private volatile boolean microphoneMute;
+  private final AtomicReference<Boolean> audioSourceMatchesRecordingSessionRef =
+      new AtomicReference<>();
+  private byte[] emptyBytes;
+
+  private final @Nullable AudioRecordErrorCallback errorCallback;
+  private final @Nullable AudioRecordStateCallback stateCallback;
+  private final @Nullable SamplesReadyCallback audioSamplesReadyCallback;
+  private final @Nullable AudioBufferCallback audioBufferCallback;
+  private final boolean isAcousticEchoCancelerSupported;
+  private final boolean isNoiseSuppressorSupported;
+
+  /**
+   * Audio thread which keeps calling ByteBuffer.read() waiting for audio
+   * to be recorded. Feeds recorded data to the native counterpart as a
+   * periodic sequence of callbacks using DataIsRecorded().
+   * This thread uses a Process.THREAD_PRIORITY_URGENT_AUDIO priority.
+   */
+  private class AudioRecordThread extends Thread {
+    private volatile boolean keepAlive = true;
+    // The AudioRecord this thread most recently read from. Written only by
+    // this thread while running, read by it again during exit cleanup. The
+    // shared WebRtcAudioRecord.this.audioRecord field may already point at a
+    // newer record by the time this thread exits, so exit cleanup must not
+    // touch the shared field.
+    private @Nullable AudioRecord activeRecord;
+    // Handoff slot for an AudioRecord whose stop path gave up waiting for
+    // this thread (see stopRecordingIfNeededImpl). Exactly one side wins the
+    // getAndSet and performs the release.
+    private final AtomicReference<AudioRecord> orphanedRecord = new AtomicReference<>();
+    private final AtomicBoolean cleanupDone = new AtomicBoolean(false);
+
+    public AudioRecordThread(String name) {
+      super(name);
+    }
+
+    @Override
+    public void run() {
+      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+      Logging.d(TAG, "AudioRecordThread" + WebRtcAudioUtils.getThreadInfo());
+      // Snapshot and assert under the lock so a concurrent stop (which sets
+      // keepAlive=false, detaches the record, and stops it under the same
+      // lock) cannot interleave between the null check and the state read.
+      synchronized (audioRecordStateLock) {
+        AudioRecord startupRecord = WebRtcAudioRecord.this.audioRecord;
+        if (keepAlive && startupRecord != null) {
+          assertTrue(startupRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING);
+        }
+      }
+
+      // Audio recording has started and the client is informed about it.
+      doAudioRecordStateCallback(AUDIO_RECORD_START);
+
+      long lastTime = System.nanoTime();
+      AudioTimestamp audioTimestamp = null;
+      if (Build.VERSION.SDK_INT >= 24) {
+        audioTimestamp = new AudioTimestamp();
+      }
+      while (keepAlive) {
+        long captureTimeNs = 0;
+        AudioRecord audioRecord;
+        synchronized (audioRecordStateLock) {
+          audioRecord = WebRtcAudioRecord.this.audioRecord;
+        }
+        // Re-check after the snapshot: a stop may have completed while this
+        // thread waited at the monitor, and a subsequent start may already
+        // have installed a NEW record into the shared field. The stop path
+        // publishes keepAlive=false before detaching, under the same lock, so
+        // a snapshot that can observe a successor record always observes
+        // keepAlive == false. Exit without touching the successor.
+        if (!keepAlive) {
+          break;
+        }
+
+        // Do not re-create the AudioRecord once stopThread() has been called
+        // (re-checked under the lock inside the branch): a dying thread that
+        // re-inits would leave behind a record that no stop path will ever
+        // release.
+        if (audioRecord == null && useAudioRecord && keepAlive) {
+          boolean result;
+          synchronized (audioRecordStateLock) {
+            // A stop may have completed while this thread was blocked on the
+            // monitor; the keepAlive read above is stale in that case.
+            result = keepAlive && initAudioRecord();
+          }
+
+          if (!result) {
+            if (keepAlive) {
+              // Failed audio record init, don't try again.
+              useAudioRecord = false;
+            }
+          } else {
+            boolean startFailed = false;
+            boolean stateMismatch = false;
+            synchronized (audioRecordStateLock) {
+              // Re-snapshot, start, and verify in one critical section, gated
+              // on keepAlive: a stop that completed in between must not let a
+              // dying reader adopt (and later stop) a successor record, and a
+              // record stopped by shutdown is not a start failure.
+              audioRecord = keepAlive ? WebRtcAudioRecord.this.audioRecord : null;
+              if (audioRecord != null) {
+                try {
+                  audioRecord.startRecording();
+                } catch (IllegalStateException e) {
+                  startFailed = true;
+                  reportWebRtcAudioRecordStartError(AudioRecordStartErrorCode.AUDIO_RECORD_START_EXCEPTION,
+                      "AudioRecord.startRecording failed: " + e.getMessage());
+                }
+                if (!startFailed
+                    && audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                  stateMismatch = true;
+                  reportWebRtcAudioRecordStartError(AudioRecordStartErrorCode.AUDIO_RECORD_START_STATE_MISMATCH,
+                      "AudioRecord.startRecording failed - incorrect state: "
+                          + audioRecord.getRecordingState());
+                }
+              }
+            }
+            if (audioRecord == null) {
+              // A concurrent stop either detached the fresh record before this
+              // thread could start it or finished while this thread waited at
+              // the monitor; that stop owns the record's release. Exit via the
+              // loop condition.
+              continue;
+            }
+            if (startFailed || stateMismatch) {
+              audioRecord = null;
+              useAudioRecord = false;
+            }
+          }
+        }
+
+        if (audioRecord != null && !useAudioRecord) {
+          synchronized (audioRecordStateLock) {
+            // Release through the shared path only while this record is still
+            // the shared one; a concurrent stop may have detached it already
+            // and taken over its release.
+            if (WebRtcAudioRecord.this.audioRecord == audioRecord) {
+              releaseAudioResources();
+            }
+          }
+          audioRecord = null;
+        }
+        
+        activeRecord = audioRecord;
+
+        int bytesRead = 0;
+        if (audioRecord != null) {
+          bytesRead = audioRecord.read(byteBuffer, byteBuffer.capacity());
+          if (bytesRead == byteBuffer.capacity()) {
+            if (microphoneMute) {
+              byteBuffer.clear();
+              byteBuffer.put(emptyBytes);
+            }
+
+            if (keepAlive) {
+              if (Build.VERSION.SDK_INT >= 24) {
+                if (audioRecord.getTimestamp(audioTimestamp, AudioTimestamp.TIMEBASE_MONOTONIC)
+                    == AudioRecord.SUCCESS) {
+                  captureTimeNs = audioTimestamp.nanoTime;
+                }
+              }
+            }
+          } else {
+            if (!keepAlive) {
+              // The stop path stopped this record to unblock the read; exit
+              // through the loop condition without reporting an error.
+              continue;
+            }
+            String errorMessage = "AudioRecord.read failed: " + bytesRead;
+            Logging.e(TAG, errorMessage);
+            
+            if (bytesRead == AudioRecord.ERROR_INVALID_OPERATION) {
+              keepAlive = false;
+              reportWebRtcAudioRecordError(errorMessage);
+            }
+            // AudioRecord is primary driver in this path, so try again if possible.
+            continue;
+          }
+        } else {
+          byteBuffer.clear();
+          byteBuffer.put(emptyBytes);
+        }
+
+        if (keepAlive && audioBufferCallback != null) {
+          captureTimeNs = audioBufferCallback.onBuffer(byteBuffer, audioFormat,
+              channelCount, sampleRate, bytesRead, captureTimeNs);
+          bytesRead = byteBuffer.capacity();
+        }
+
+        // It's possible we've been shut down during the read, and stopRecording() tried and
+        // failed to join this thread. To be a bit safer, try to avoid calling any native methods
+        // in case they've been unregistered after stopRecording() returned.
+        //
+        // Do NOT decide using a value cached before the blocking read. Re-check
+        // nativeCalledInitRecording under nativeDataLock immediately before the JNI call:
+        // native StopRecording clears direct_buffer_address_ = nullptr only after Java
+        // stopRecording() returns. Taking the same lock in stopRecording() guarantees that
+        // no nativeDataIsRecorded() can run after (or concurrently with) that reset.
+        // Previously a stale cached `true` let this thread call nativeDataIsRecorded()
+        // with a null direct buffer and abort in libc++ span
+        // ("span:443 ... passed nullptr with non-zero length") inside
+        // AudioDeviceBuffer::SetRecordedBuffer (webrtc-sdk issues #315/#320).
+        synchronized (nativeDataLock) {
+          if (keepAlive && nativeCalledInitRecording.get()) {
+            nativeDataIsRecorded(nativeAudioRecord, bytesRead, captureTimeNs);
+          }
+        }
+        if (audioSamplesReadyCallback != null) {
+          // Copy the entire byte buffer array. The start of the byteBuffer is not necessarily
+          // at index 0.
+          byte[] data = Arrays.copyOfRange(byteBuffer.array(), byteBuffer.arrayOffset(),
+              byteBuffer.capacity() + byteBuffer.arrayOffset());
+          audioSamplesReadyCallback.onWebRtcAudioRecordSamplesReady(
+              new JavaAudioDeviceModule.AudioSamples(audioFormat, channelCount, sampleRate, data));
+        }
+      }
+
+      // Stop only the record this thread was reading. The shared field may
+      // already point at a newer AudioRecord created by a subsequent start;
+      // stopping that one would corrupt the new reader's in-flight read.
+      try {
+        if (activeRecord != null) {
+          activeRecord.stop();
+        }
+      } catch (IllegalStateException e) {
+        Logging.e(TAG, "AudioRecord.stop failed: " + e.getMessage());
+      }
+      cleanupDone.set(true);
+      AudioRecord orphan = orphanedRecord.getAndSet(null);
+      if (orphan != null) {
+        // The stop path timed out joining this thread and transferred release
+        // responsibility here: releasing while this thread might still have
+        // been inside AudioRecord.read() would corrupt the platform client
+        // proxy state and abort the process.
+        Logging.w(TAG, "Releasing orphaned AudioRecord after delayed thread exit");
+        try {
+          orphan.stop();
+        } catch (IllegalStateException e) {
+          // Already stopped by the stop path.
+        }
+        orphan.release();
+      }
+      doAudioRecordStateCallback(AUDIO_RECORD_STOP);
+    }
+
+    // Stops the inner thread loop. Does not block the calling thread.
+    public void stopThread() {
+      Logging.d(TAG, "stopThread");
+      keepAlive = false;
+    }
+
+    // Called by the stop path when its join timed out. Returns null when this
+    // thread will release the record on exit, or the record itself when this
+    // thread has already finished cleanup and the caller must release it.
+    // Exactly one side observes the record, in every interleaving.
+    public @Nullable AudioRecord transferRecordOwnership(AudioRecord record) {
+      orphanedRecord.set(record);
+      if (cleanupDone.get()) {
+        return orphanedRecord.getAndSet(null);
+      }
+      return null;
+    }
+  }
+
+  @CalledByNative
+  WebRtcAudioRecord(Context context, AudioManager audioManager) {
+    this(context, newDefaultScheduler() /* scheduler */, audioManager, DEFAULT_AUDIO_SOURCE,
+        DEFAULT_AUDIO_FORMAT, null /* errorCallback */, null /* stateCallback */,
+        null /* audioSamplesReadyCallback */, null /* audioBufferCallback */,
+        WebRtcAudioEffects.isAcousticEchoCancelerSupported(),
+        WebRtcAudioEffects.isNoiseSuppressorSupported(),
+        WebRtcAudioManager.getSampleRate(audioManager) /* expectedSampleRate */,
+        1 /* expectedChannelCount */
+        );
+  }
+
+  public WebRtcAudioRecord(Context context, ScheduledExecutorService scheduler,
+      AudioManager audioManager, int audioSource, int audioFormat,
+      @Nullable AudioRecordErrorCallback errorCallback,
+      @Nullable AudioRecordStateCallback stateCallback,
+      @Nullable SamplesReadyCallback audioSamplesReadyCallback,
+      @Nullable AudioBufferCallback audioBufferCallback,
+      boolean isAcousticEchoCancelerSupported, boolean isNoiseSuppressorSupported,
+      int expectedSampleRate, int expectedChannelCount
+  ) {
+    if (isAcousticEchoCancelerSupported && !WebRtcAudioEffects.isAcousticEchoCancelerSupported()) {
+      throw new IllegalArgumentException("HW AEC not supported");
+    }
+    if (isNoiseSuppressorSupported && !WebRtcAudioEffects.isNoiseSuppressorSupported()) {
+      throw new IllegalArgumentException("HW NS not supported");
+    }
+    this.context = context;
+    this.executor = scheduler;
+    this.audioManager = audioManager;
+    this.audioSource = audioSource;
+    this.audioFormat = audioFormat;
+    this.errorCallback = errorCallback;
+    this.stateCallback = stateCallback;
+    this.audioSamplesReadyCallback = audioSamplesReadyCallback;
+    this.audioBufferCallback = audioBufferCallback;
+    this.isAcousticEchoCancelerSupported = isAcousticEchoCancelerSupported;
+    this.isNoiseSuppressorSupported = isNoiseSuppressorSupported;
+    this.expectedSampleRate = expectedSampleRate;
+    this.expectedChannelCount = expectedChannelCount;
+    Logging.d(TAG, "ctor" + WebRtcAudioUtils.getThreadInfo());
+  }
+
+  @CalledByNative
+  public void setNativeAudioRecord(long nativeAudioRecord) {
+    this.nativeAudioRecord = nativeAudioRecord;
+  }
+
+  @CalledByNative
+  boolean isAcousticEchoCancelerSupported() {
+    return isAcousticEchoCancelerSupported;
+  }
+
+  @CalledByNative
+  boolean isNoiseSuppressorSupported() {
+    return isNoiseSuppressorSupported;
+  }
+
+  // Returns true if a valid call to verifyAudioConfig() has been done. Should always be
+  // checked before using the returned value of isAudioSourceMatchingRecordingSession().
+  @CalledByNative
+  boolean isAudioConfigVerified() {
+    return audioSourceMatchesRecordingSessionRef.get() != null;
+  }
+
+  // Returns true if verifyAudioConfig() succeeds. This value is set after a specific delay when
+  // startRecording() has been called. Hence, should preferably be called in combination with
+  // stopRecording() to ensure that it has been set properly. `isAudioConfigVerified` is
+  // enabled in WebRtcAudioRecord to ensure that the returned value is valid.
+  @CalledByNative
+  boolean isAudioSourceMatchingRecordingSession() {
+    Boolean audioSourceMatchesRecordingSession = audioSourceMatchesRecordingSessionRef.get();
+    if (audioSourceMatchesRecordingSession == null) {
+      Logging.w(TAG, "Audio configuration has not yet been verified");
+      return false;
+    }
+    return audioSourceMatchesRecordingSession;
+  }
+
+  @CalledByNative
+  private boolean enableBuiltInAEC(boolean enable) {
+    Logging.d(TAG, "enableBuiltInAEC(" + enable + ")");
+    return effects.setAEC(enable);
+  }
+
+  @CalledByNative
+  private boolean enableBuiltInNS(boolean enable) {
+    Logging.d(TAG, "enableBuiltInNS(" + enable + ")");
+    return effects.setNS(enable);
+  }
+
+  void applyPlatformAudioProcessingOptions(@Nullable AudioProcessingOptions options) {
+    if (options == null) {
+      return;
+    }
+
+    // AudioRecord prewarm can create the audio session before the sender applies
+    // track options. Apply only Android platform AEC/NS here. WebRTC software
+    // APM processing is still resolved by the voice engine when sending.
+    effects.setAEC(shouldUsePlatformEffect(
+        options.echoCancellation, options.echoCancellationMode, isAcousticEchoCancelerSupported));
+    effects.setNS(shouldUsePlatformEffect(
+        options.noiseSuppression, options.noiseSuppressionMode, isNoiseSuppressorSupported));
+  }
+
+  private static boolean shouldUsePlatformEffect(
+      boolean enabled, AudioProcessingMode mode, boolean available) {
+    return enabled && available && mode != AudioProcessingMode.SOFTWARE;
+  }
+
+  @CalledByNative
+  boolean isBuiltInAECRequested() {
+    return effects.shouldEnableAEC();
+  }
+
+  @CalledByNative
+  boolean hasBuiltInAEC() {
+    return effects.hasAEC();
+  }
+
+  @CalledByNative
+  boolean isBuiltInAECEnabled() {
+    return effects.isAECEnabled();
+  }
+
+  @CalledByNative
+  boolean isBuiltInNSRequested() {
+    return effects.shouldEnableNS();
+  }
+
+  @CalledByNative
+  boolean hasBuiltInNS() {
+    return effects.hasNS();
+  }
+
+  @CalledByNative
+  boolean isBuiltInNSEnabled() {
+    return effects.isNSEnabled();
+  }
+
+  WebRtcAudioEffects.State getBuiltInAudioEffectsState() {
+    return effects.getState();
+  }
+
+  public void setUseAudioRecord(boolean enable) {
+    Logging.d(TAG, "setUseAudioRecord(" + enable + ")");
+    this.useAudioRecord = enable;
+  }
+
+  /**
+   * Allows clients to init recording manually.
+   * 
+   * @return true if recording was initialized correctly.
+   */
+  public boolean initRecordingIfNeeded() {
+    synchronized (audioRecordStateLock) {
+      if (audioRecord == null){
+        return initRecordingImpl(expectedSampleRate, expectedChannelCount, false) >= 0;
+      }
+    }
+    return true;
+  }
+
+  @CalledByNative
+  private int initRecording(int sampleRate, int channels) {
+    Logging.d(TAG, "initRecording(sampleRate=" + sampleRate + ", channels=" + channels + ")");
+
+    synchronized (audioRecordStateLock) {
+      if (nativeCalledInitRecording.get()) {
+        reportWebRtcAudioRecordInitError("InitRecording called twice without StopRecording.");
+        return -1;
+      }
+
+      final int result;
+      if (audioRecord == null) {
+        result = initRecordingImpl(sampleRate, channels, true);
+      } else {
+        // initRecording was already called previously by client.
+        // Handle required steps for native libwebrtc.
+        final int framesPerBuffer = getFramesPerBuffer(sampleRate);
+        if (byteBuffer == null) {
+          throw new IllegalStateException("initRecording: byteBuffer is null!");
+        }
+        nativeCacheDirectBufferAddress(nativeAudioRecord, byteBuffer);
+        result = framesPerBuffer;
+      }
+
+      // Do NOT publish nativeCalledInitRecording here. Native AudioRecordJni::InitRecording()
+      // sets frames_per_buffer_ / initialized_ only after this JNI call returns, so a
+      // running AudioRecordThread could otherwise call nativeDataIsRecorded() too early.
+      // The flag is published from @CalledByNative startRecording(), after InitRecording()
+      // has completed. A failed InitRecording leaves the flag false, preventing prewarm /
+      // requestStartRecording from delivering a null direct buffer (webrtc-sdk #315/#320).
+      return result;
+    }
+  }
+
+  private int initRecordingImpl(int sampleRate, int channels, boolean nativeCall) {
+    Logging.d(TAG, "initRecordingImpl(sampleRate=" + sampleRate + ", channels=" + channels + ")");
+    if (audioRecord != null) {
+      reportWebRtcAudioRecordInitError("InitRecording called twice without StopRecording.");
+      return -1;
+    }
+    this.sampleRate = sampleRate;
+    this.channelCount = channels;
+    final int bytesPerFrame = getBytesPerFrame(channels, this.audioFormat);
+    final int framesPerBuffer = getFramesPerBuffer(sampleRate);
+    byteBuffer = ByteBuffer.allocateDirect(bytesPerFrame * framesPerBuffer);
+    if (!byteBuffer.hasArray()) {
+      reportWebRtcAudioRecordInitError("ByteBuffer does not have backing array.");
+      return -1;
+    }
+    Logging.d(TAG, "byteBuffer.capacity: " + byteBuffer.capacity());
+    emptyBytes = new byte[byteBuffer.capacity()];
+    // Rather than passing the ByteBuffer with every callback (requiring
+    // the potentially expensive GetDirectBufferAddress) we simply have the
+    // the native class cache the address to the memory once.
+    // Caching can only be done on the native thread.
+    if (nativeCall) {
+      nativeCacheDirectBufferAddress(nativeAudioRecord, byteBuffer);
+    }
+
+    if(useAudioRecord) {
+      boolean result = initAudioRecord();
+      if (!result) {
+        return -1;
+      }
+    }
+
+    // Check number of active recording sessions. Should be zero but we have seen conflict cases
+    // and adding a log for it can help us figure out details about conflicting sessions.
+    final int numActiveRecordingSessions =
+        logRecordingConfigurations(audioRecord, false /* verifyAudioConfig */);
+    if (numActiveRecordingSessions != 0) {
+      // Log the conflict as a warning since initialization did in fact succeed. Most likely, the
+      // upcoming call to startRecording() will fail under these conditions.
+      Logging.w(
+          TAG, "Potential microphone conflict. Active sessions: " + numActiveRecordingSessions);
+    }
+    return framesPerBuffer;
+  }
+
+  private boolean initAudioRecord() {
+    if (sampleRate == 0 || channelCount == 0) {
+      Logging.w(TAG, "initAudioRecord called before initRecord!");
+      return false;
+    }
+
+    synchronized (audioRecordStateLock) {
+      if (audioRecord != null) {
+        reportWebRtcAudioRecordInitError("InitAudioRecord called twice without StopRecording.");
+        return false;
+      }
+      // Get the minimum buffer size required for the successful creation of
+      // an AudioRecord object, in byte units.
+      // Note that this size doesn't guarantee a smooth recording under load.
+      final int channelConfig = channelCountToConfiguration(channelCount);
+      int minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat);
+      if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
+        reportWebRtcAudioRecordInitError("AudioRecord.getMinBufferSize failed: " + minBufferSize);
+        return false;
+      }
+      Logging.d(TAG, "AudioRecord.getMinBufferSize: " + minBufferSize);
+  
+      // Use a larger buffer size than the minimum required when creating the
+      // AudioRecord instance to ensure smooth recording under load. It has been
+      // verified that it does not increase the actual recording latency.
+      int bufferSizeInBytes = Math.max(BUFFER_SIZE_FACTOR * minBufferSize, byteBuffer.capacity());
+      Logging.d(TAG, "bufferSizeInBytes: " + bufferSizeInBytes);
+
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          // Use the AudioRecord.Builder class on Android M (23) and above.
+          // Throws IllegalArgumentException.
+          audioRecord = createAudioRecordOnMOrHigher(
+              audioSource, sampleRate, channelConfig, audioFormat, bufferSizeInBytes);
+          audioSourceMatchesRecordingSessionRef.set(null);
+          if (preferredDevice != null) {
+            setPreferredDevice(preferredDevice);
+          }
+        } else {
+          // Use the old AudioRecord constructor for API levels below 23.
+          // Throws UnsupportedOperationException.
+          audioRecord = createAudioRecordOnLowerThanM(
+              audioSource, sampleRate, channelConfig, audioFormat, bufferSizeInBytes);
+          audioSourceMatchesRecordingSessionRef.set(null);
+        }
+      } catch (IllegalArgumentException | UnsupportedOperationException e) {
+        // Report of exception message is sufficient. Example: "Cannot create AudioRecord".
+        reportWebRtcAudioRecordInitError(e.getMessage());
+        releaseAudioResources();
+        return false;
+      }
+      if (audioRecord == null || audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+        reportWebRtcAudioRecordInitError("Creation or initialization of audio recorder failed.");
+        releaseAudioResources();
+        return false;
+      }
+
+      effects.enable(audioRecord.getAudioSessionId());
+
+      logMainParameters();
+      logMainParametersExtended();
+    }
+    return true;
+  }
+  /**
+   * Prefer a specific {@link AudioDeviceInfo} device for recording. Calling after recording starts
+   * is valid but may cause a temporary interruption if the audio routing changes.
+   */
+  @RequiresApi(Build.VERSION_CODES.M)
+  @TargetApi(Build.VERSION_CODES.M)
+  void setPreferredDevice(@Nullable AudioDeviceInfo preferredDevice) {
+    Logging.d(
+        TAG, "setPreferredDevice " + (preferredDevice != null ? preferredDevice.getId() : null));
+    this.preferredDevice = preferredDevice;
+    if (audioRecord != null) {
+      if (!audioRecord.setPreferredDevice(preferredDevice)) {
+        Logging.e(TAG, "setPreferredDevice failed");
+      }
+    }
+  }
+
+  public boolean prewarmRecordingIfNeeded() {
+    if(audioThread == null) {
+      synchronized(audioRecordStateLock) {
+        synchronized (audioThreadStateLock) {
+          if (audioThread == null) {
+            return startRecordingImpl();
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  public boolean startRecordingIfNeeded() {
+    clientCalledStartRecording.set(true);
+    if(audioThread == null) {
+      synchronized(audioRecordStateLock) {
+        synchronized (audioThreadStateLock) {
+          if (audioThread == null) {
+            return startRecordingImpl();
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  @CalledByNative
+  private boolean startRecording() {
+    if (!nativeCalledStartRecording.compareAndSet(false, true)) {
+      throw new IllegalStateException("startRecording called twice without stopRecording");
+    }
+    // Native InitRecording() has completed and set frames_per_buffer_ / initialized_
+    // before native calls StartRecording() -> this method. Publish the flag under
+    // nativeDataLock before starting AudioRecordThread so the thread does not skip
+    // the first recorded buffer, but not before the native side is ready
+    // (webrtc-sdk #315/#320).
+    synchronized (nativeDataLock) {
+      nativeCalledInitRecording.set(true);
+    }
+    if (audioThread == null) {
+      boolean started = false;
+      synchronized(audioRecordStateLock) {
+        synchronized (audioThreadStateLock) {
+          if (audioThread == null) {
+            started = startRecordingImpl();
+          } else {
+            started = true;
+          }
+        }
+      }
+      if (!started) {
+        synchronized (nativeDataLock) {
+          nativeCalledInitRecording.set(false);
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private boolean startRecordingImpl() {
+    Logging.d(TAG, "startRecording");
+    synchronized (audioRecordStateLock) {
+      synchronized (audioThreadStateLock) {
+        assertTrue(audioThread == null);
+        // Disabling useAudioRecord allows for "recordingless" recording, 
+        // where we emit audio buffers to be mixed in by client.
+        if (useAudioRecord) {
+          // A failed initRecording leaves audioRecord null. Client callers such as
+          // prewarmRecordingIfNeeded can reach this point in that state, so report
+          // it as a start error instead of asserting.
+          if (audioRecord == null) {
+            reportWebRtcAudioRecordStartError(AudioRecordStartErrorCode.AUDIO_RECORD_START_STATE_MISMATCH,
+                "AudioRecord.startRecording failed: recorder was not initialized");
+            // Reset on failure so a later native StartRecording is not rejected as
+            // "called twice without stopRecording" (webrtc-sdk issue #343).
+            nativeCalledStartRecording.set(false);
+            return false;
+          }
+          try {
+            audioRecord.startRecording();
+          } catch (IllegalStateException e) {
+            reportWebRtcAudioRecordStartError(AudioRecordStartErrorCode.AUDIO_RECORD_START_EXCEPTION,
+                "AudioRecord.startRecording failed: " + e.getMessage());
+            // webrtc-sdk issue #343: keep nativeCalledStartRecording consistent on failure.
+            nativeCalledStartRecording.set(false);
+            return false;
+          }
+          if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+            reportWebRtcAudioRecordStartError(AudioRecordStartErrorCode.AUDIO_RECORD_START_STATE_MISMATCH,
+                "AudioRecord.startRecording failed - incorrect state: "
+                    + audioRecord.getRecordingState());
+            // webrtc-sdk issue #343: keep nativeCalledStartRecording consistent on failure.
+            nativeCalledStartRecording.set(false);
+            return false;
+          }
+        }
+        audioThread = new AudioRecordThread("AudioRecordJavaThread");
+        audioThread.start();
+        scheduleLogRecordingConfigurationsTask(audioRecord);
+        return true;
+      }
+    }
+  }
+
+  private final AtomicBoolean clientCalledStartRecording = new AtomicBoolean(false);
+  private final AtomicBoolean nativeCalledInitRecording = new AtomicBoolean(false);
+  private final AtomicBoolean nativeCalledStartRecording = new AtomicBoolean(false);
+  // Serializes transitions of nativeCalledInitRecording with the actual
+  // nativeDataIsRecorded() JNI call. Native StopRecording clears
+  // direct_buffer_address_ only after Java stopRecording() returns, so holding
+  // this lock in stopRecording() guarantees no in-flight callback can observe a
+  // null direct buffer (webrtc-sdk issues #315/#320).
+  private final Object nativeDataLock = new Object();
+
+  public boolean stopRecordingIfNeeded() {
+    Logging.d(TAG, "stopRecordingIfNeeded");
+    synchronized(audioRecordStateLock) {
+      clientCalledStartRecording.set(false);
+      if (audioThread == null) {
+        return true;
+      }
+    }
+    return stopRecordingIfNeededImpl();
+  }
+
+  @CalledByNative
+  private boolean stopRecording() {
+    Logging.d(TAG, "stopRecording");
+    synchronized (audioRecordStateLock) {
+      // Path 2 of webrtc-sdk issues #315/#320: when the client called
+      // requestStartRecording() (clientCalledStartRecording == true),
+      // stopRecordingIfNeededImpl() early-returns and leaves AudioRecordThread alive
+      // (needed for keep-recording/local meter). Previously this method returned to
+      // native immediately, native cleared direct_buffer_address_ = nullptr, and the
+      // still-running AudioRecordThread called nativeDataIsRecorded() with a null
+      // buffer -> SIGABRT in AudioDeviceBuffer::SetRecordedBuffer.
+      //
+      // Clear the flag under nativeDataLock BEFORE returning to native. Acquiring the
+      // lock waits for any in-flight nativeDataIsRecorded() to finish, and the reset
+      // prevents the still-alive AudioRecordThread from starting a new native call
+      // after native has cleared the direct buffer.
+      synchronized (nativeDataLock) {
+        nativeCalledStartRecording.set(false);
+        nativeCalledInitRecording.set(false);
+      }
+    }
+    return stopRecordingIfNeededImpl();
+  }
+
+  private boolean stopRecordingIfNeededImpl() {
+    final AudioRecordThread stoppingThread;
+    final @Nullable AudioRecord stoppingRecord;
+    synchronized(audioRecordStateLock) {
+      if(clientCalledStartRecording.get() || nativeCalledStartRecording.get()) {
+        // Someone has still requested recording, ignore stop request.
+        return true;
+      }
+
+      if (audioThread == null) {
+        // Already stopped by a concurrent caller.
+        return true;
+      }
+
+      Logging.d(TAG, "stopping recording");
+      if (future != null) {
+        if (!future.isDone()) {
+          // Might be needed if the client calls startRecording(), stopRecording() back-to-back.
+          future.cancel(true /* mayInterruptIfRunning */);
+        }
+        future = null;
+      }
+      stoppingThread = audioThread;
+      audioThread = null;
+      stoppingThread.stopThread();
+
+      // Detach the AudioRecord from the shared state before waiting for the
+      // thread, so a subsequent init/start builds fresh state instead of
+      // touching a record the stopping thread may still be reading.
+      stoppingRecord = audioRecord;
+      audioRecord = null;
+      effects.release();
+      audioSourceMatchesRecordingSessionRef.set(null);
+
+      // Stop the record before joining the thread. A blocking
+      // AudioRecord.read() only returns promptly once the record leaves the
+      // recording state, so without this the join below times out whenever
+      // the reader is stuck inside read().
+      if (stoppingRecord != null) {
+        try {
+          stoppingRecord.stop();
+        } catch (IllegalStateException e) {
+          Logging.e(TAG, "AudioRecord.stop failed: " + e.getMessage());
+        }
+      }
+    }
+
+    // Join outside audioRecordStateLock. The audio thread acquires that lock
+    // at the top of every loop iteration, so joining while holding it turns
+    // any stop that races a loop boundary into a guaranteed join timeout:
+    // the thread waits for the lock while the join waits for the thread.
+    if (!ThreadUtils.joinUninterruptibly(stoppingThread, AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS)) {
+      Logging.e(TAG, "Join of AudioRecordJavaThread timed out");
+      WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
+      // The thread may still be inside AudioRecord.read(). Releasing the
+      // record here corrupts the platform AudioRecord client proxy and
+      // aborts the process (releaseBuffer: mUnreleased out of range), so
+      // hand release responsibility to the thread instead.
+      if (stoppingRecord != null) {
+        AudioRecord unclaimed = stoppingThread.transferRecordOwnership(stoppingRecord);
+        if (unclaimed != null) {
+          // The thread finished its cleanup during the handoff; no reader can
+          // be inside read() anymore, so releasing here is safe.
+          unclaimed.release();
+        }
+      }
+      return true;
+    }
+
+    if (stoppingRecord != null) {
+      stoppingRecord.release();
+    }
+    return true;
+  }
+
+  @TargetApi(Build.VERSION_CODES.M)
+  private static AudioRecord createAudioRecordOnMOrHigher(
+      int audioSource, int sampleRate, int channelConfig, int audioFormat, int bufferSizeInBytes) {
+    Logging.d(TAG, "createAudioRecordOnMOrHigher");
+    return new AudioRecord.Builder()
+        .setAudioSource(audioSource)
+        .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(audioFormat)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelConfig)
+                            .build())
+        .setBufferSizeInBytes(bufferSizeInBytes)
+        .build();
+  }
+
+  private static AudioRecord createAudioRecordOnLowerThanM(
+      int audioSource, int sampleRate, int channelConfig, int audioFormat, int bufferSizeInBytes) {
+    Logging.d(TAG, "createAudioRecordOnLowerThanM");
+    return new AudioRecord(audioSource, sampleRate, channelConfig, audioFormat, bufferSizeInBytes);
+  }
+
+  private void logMainParameters() {
+    synchronized(audioRecordStateLock) {
+      if(audioRecord != null) {
+        Logging.d(TAG,
+            "AudioRecord: "
+                + "session ID: " + audioRecord.getAudioSessionId() + ", "
+                + "channels: " + audioRecord.getChannelCount() + ", "
+                + "sample rate: " + audioRecord.getSampleRate());
+      }
+    }
+  }
+
+  @TargetApi(Build.VERSION_CODES.M)
+  private void logMainParametersExtended() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      synchronized(audioRecordStateLock) {
+        if(audioRecord != null) {
+          Logging.d(TAG,
+              "AudioRecord: "
+                  // The frame count of the native AudioRecord buffer.
+                  + "buffer size in frames: " + audioRecord.getBufferSizeInFrames());
+        }
+      }
+    }
+  }
+
+  @TargetApi(Build.VERSION_CODES.N)
+  // Checks the number of active recording sessions and logs the states of all active sessions.
+  // Returns number of active sessions. Note that this could occur on arbituary thread.
+  private int logRecordingConfigurations(AudioRecord audioRecord, boolean verifyAudioConfig) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+      Logging.w(TAG, "AudioManager#getActiveRecordingConfigurations() requires N or higher");
+      return 0;
+    }
+    if (audioRecord == null) {
+      return 0;
+    }
+
+    // Get a list of the currently active audio recording configurations of the device (can be more
+    // than one). An empty list indicates there is no recording active when queried.
+    List<AudioRecordingConfiguration> configs = audioManager.getActiveRecordingConfigurations();
+    final int numActiveRecordingSessions = configs.size();
+    Logging.d(TAG, "Number of active recording sessions: " + numActiveRecordingSessions);
+    if (numActiveRecordingSessions > 0) {
+      logActiveRecordingConfigs(audioRecord.getAudioSessionId(), configs);
+      if (verifyAudioConfig) {
+        // Run an extra check to verify that the existing audio source doing the recording (tied
+        // to the AudioRecord instance) is matching what the audio recording configuration lists
+        // as its client parameters. If these do not match, recording might work but under invalid
+        // conditions.
+        audioSourceMatchesRecordingSessionRef.set(
+            verifyAudioConfig(audioRecord.getAudioSource(), audioRecord.getAudioSessionId(),
+                audioRecord.getFormat(), audioRecord.getRoutedDevice(), configs));
+      }
+    }
+    return numActiveRecordingSessions;
+  }
+
+  // Helper method which throws an exception  when an assertion has failed.
+  private static void assertTrue(boolean condition) {
+    if (!condition) {
+      throw new AssertionError("Expected condition to be true");
+    }
+  }
+
+  private int channelCountToConfiguration(int channels) {
+    return (channels == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO);
+  }
+
+  private native void nativeCacheDirectBufferAddress(
+      long nativeAudioRecordJni, ByteBuffer byteBuffer);
+  private native void nativeDataIsRecorded(
+      long nativeAudioRecordJni, int bytes, long captureTimestampNs);
+
+  // Sets all recorded samples to zero if `mute` is true, i.e., ensures that
+  // the microphone is muted.
+  public void setMicrophoneMute(boolean mute) {
+    Logging.w(TAG, "setMicrophoneMute(" + mute + ")");
+    microphoneMute = mute;
+  }
+
+  // Sets whether NoiseSuppressor should be enabled or disabled.
+  // Returns true if the enabling was successful, otherwise false is returned (this is also the case
+  // if the NoiseSuppressor effect is not supported).
+  public boolean setNoiseSuppressorEnabled(boolean enabled) {
+    if (!WebRtcAudioEffects.isNoiseSuppressorSupported()) {
+      Logging.e(TAG, "Noise suppressor is not supported.");
+      return false;
+    }
+    Logging.w(TAG, "SetNoiseSuppressorEnabled(" + enabled + ")");
+    return effects.toggleNS(enabled);
+  }
+
+  // Releases the native AudioRecord resources.
+  private void releaseAudioResources() {
+    Logging.d(TAG, "releaseAudioResources");
+    synchronized (audioRecordStateLock) {
+      effects.release();
+      if (audioRecord != null) {
+        audioRecord.release();
+        audioRecord = null;
+      }
+    }
+    audioSourceMatchesRecordingSessionRef.set(null);
+  }
+
+  private void reportWebRtcAudioRecordInitError(String errorMessage) {
+    Logging.e(TAG, "Init recording error: " + errorMessage);
+    WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
+    logRecordingConfigurations(audioRecord, false /* verifyAudioConfig */);
+    if (errorCallback != null) {
+      errorCallback.onWebRtcAudioRecordInitError(errorMessage);
+    }
+  }
+
+  private void reportWebRtcAudioRecordStartError(
+      AudioRecordStartErrorCode errorCode, String errorMessage) {
+    Logging.e(TAG, "Start recording error: " + errorCode + ". " + errorMessage);
+    WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
+    logRecordingConfigurations(audioRecord, false /* verifyAudioConfig */);
+    if (errorCallback != null) {
+      errorCallback.onWebRtcAudioRecordStartError(errorCode, errorMessage);
+    }
+  }
+
+  private void reportWebRtcAudioRecordError(String errorMessage) {
+    Logging.e(TAG, "Run-time recording error: " + errorMessage);
+    WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
+    if (errorCallback != null) {
+      errorCallback.onWebRtcAudioRecordError(errorMessage);
+    }
+  }
+
+  private void doAudioRecordStateCallback(int audioState) {
+    Logging.d(TAG, "doAudioRecordStateCallback: " + audioStateToString(audioState));
+    if (stateCallback != null) {
+      if (audioState == WebRtcAudioRecord.AUDIO_RECORD_START) {
+        stateCallback.onWebRtcAudioRecordStart();
+      } else if (audioState == WebRtcAudioRecord.AUDIO_RECORD_STOP) {
+        stateCallback.onWebRtcAudioRecordStop();
+      } else {
+        Logging.e(TAG, "Invalid audio state");
+      }
+    }
+  }
+
+  // Reference from Android code, AudioFormat.getBytesPerSample. BitPerSample / 8
+  // Default audio data format is PCM 16 bits per sample.
+  // Guaranteed to be supported by all devices
+  private static int getBytesPerSample(int audioFormat) {
+    switch (audioFormat) {
+      case AudioFormat.ENCODING_PCM_8BIT:
+        return 1;
+      case AudioFormat.ENCODING_PCM_16BIT:
+      case AudioFormat.ENCODING_IEC61937:
+      case AudioFormat.ENCODING_DEFAULT:
+        return 2;
+      case AudioFormat.ENCODING_PCM_FLOAT:
+        return 4;
+      case AudioFormat.ENCODING_INVALID:
+      default:
+        throw new IllegalArgumentException("Bad audio format " + audioFormat);
+    }
+  }
+
+  private static int getBytesPerFrame(int channels, int audioFormat) {
+    return channels * getBytesPerSample(audioFormat);
+  }
+
+  private static int getFramesPerBuffer(int sampleRate) {
+    return sampleRate / BUFFERS_PER_SECOND;
+  }
+
+  // Use an ExecutorService to schedule a task after a given delay where the task consists of
+  // checking (by logging) the current status of active recording sessions.
+  private void scheduleLogRecordingConfigurationsTask(AudioRecord audioRecord) {
+    Logging.d(TAG, "scheduleLogRecordingConfigurationsTask");
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+      return;
+    }
+
+    Callable<String> callable = () -> {
+      if (this.audioRecord == audioRecord) {
+        logRecordingConfigurations(audioRecord, true /* verifyAudioConfig */);
+      } else {
+        Logging.d(TAG, "audio record has changed");
+      }
+      return "Scheduled task is done";
+    };
+
+    if (future != null && !future.isDone()) {
+      future.cancel(true /* mayInterruptIfRunning */);
+    }
+    // Schedule call to logRecordingConfigurations() from executor thread after fixed delay.
+    future = executor.schedule(callable, CHECK_REC_STATUS_DELAY_MS, TimeUnit.MILLISECONDS);
+  };
+
+  @TargetApi(Build.VERSION_CODES.N)
+  private static boolean logActiveRecordingConfigs(
+      int session, List<AudioRecordingConfiguration> configs) {
+    assertTrue(!configs.isEmpty());
+    final Iterator<AudioRecordingConfiguration> it = configs.iterator();
+    Logging.d(TAG, "AudioRecordingConfigurations: ");
+    while (it.hasNext()) {
+      final AudioRecordingConfiguration config = it.next();
+      StringBuilder conf = new StringBuilder();
+      // The audio source selected by the client.
+      final int audioSource = config.getClientAudioSource();
+      conf.append("  client audio source=")
+          .append(WebRtcAudioUtils.audioSourceToString(audioSource))
+          .append(", client session id=")
+          .append(config.getClientAudioSessionId())
+          // Compare with our own id (based on AudioRecord#getAudioSessionId()).
+          .append(" (")
+          .append(session)
+          .append(")")
+          .append("\n");
+      // Audio format at which audio is recorded on this Android device. Note that it may differ
+      // from the client application recording format (see getClientFormat()).
+      AudioFormat format = config.getFormat();
+      conf.append("  Device AudioFormat: ")
+          .append("channel count=")
+          .append(format.getChannelCount())
+          .append(", channel index mask=")
+          .append(format.getChannelIndexMask())
+          // Only AudioFormat#CHANNEL_IN_MONO is guaranteed to work on all devices.
+          .append(", channel mask=")
+          .append(WebRtcAudioUtils.channelMaskToString(format.getChannelMask()))
+          .append(", encoding=")
+          .append(WebRtcAudioUtils.audioEncodingToString(format.getEncoding()))
+          .append(", sample rate=")
+          .append(format.getSampleRate())
+          .append("\n");
+      // Audio format at which the client application is recording audio.
+      format = config.getClientFormat();
+      conf.append("  Client AudioFormat: ")
+          .append("channel count=")
+          .append(format.getChannelCount())
+          .append(", channel index mask=")
+          .append(format.getChannelIndexMask())
+          // Only AudioFormat#CHANNEL_IN_MONO is guaranteed to work on all devices.
+          .append(", channel mask=")
+          .append(WebRtcAudioUtils.channelMaskToString(format.getChannelMask()))
+          .append(", encoding=")
+          .append(WebRtcAudioUtils.audioEncodingToString(format.getEncoding()))
+          .append(", sample rate=")
+          .append(format.getSampleRate())
+          .append("\n");
+      // Audio input device used for this recording session.
+      final AudioDeviceInfo device = config.getAudioDevice();
+      if (device != null) {
+        assertTrue(device.isSource());
+        conf.append("  AudioDevice: ")
+            .append("type=")
+            .append(WebRtcAudioUtils.deviceTypeToString(device.getType()))
+            .append(", id=")
+            .append(device.getId());
+      }
+      Logging.d(TAG, conf.toString());
+    }
+    return true;
+  }
+
+  // Verify that the client audio configuration (device and format) matches the requested
+  // configuration (same as AudioRecord's).
+  @TargetApi(Build.VERSION_CODES.N)
+  private static boolean verifyAudioConfig(int source, int session, AudioFormat format,
+      AudioDeviceInfo device, List<AudioRecordingConfiguration> configs) {
+    assertTrue(!configs.isEmpty());
+    final Iterator<AudioRecordingConfiguration> it = configs.iterator();
+    while (it.hasNext()) {
+      final AudioRecordingConfiguration config = it.next();
+      final AudioDeviceInfo configDevice = config.getAudioDevice();
+      if (configDevice == null) {
+        continue;
+      }
+      if ((config.getClientAudioSource() == source)
+          && (config.getClientAudioSessionId() == session)
+          // Check the client format (should match the format of the AudioRecord instance).
+          && (config.getClientFormat().getEncoding() == format.getEncoding())
+          && (config.getClientFormat().getSampleRate() == format.getSampleRate())
+          && (config.getClientFormat().getChannelMask() == format.getChannelMask())
+          && (config.getClientFormat().getChannelIndexMask() == format.getChannelIndexMask())
+          // Ensure that the device format is properly configured.
+          && (config.getFormat().getEncoding() != AudioFormat.ENCODING_INVALID)
+          && (config.getFormat().getSampleRate() > 0)
+          //  For the channel mask, either the position or index-based value must be valid.
+          && ((config.getFormat().getChannelMask() != AudioFormat.CHANNEL_INVALID)
+              || (config.getFormat().getChannelIndexMask() != AudioFormat.CHANNEL_INVALID))
+          && checkDeviceMatch(configDevice, device)) {
+        Logging.d(TAG, "verifyAudioConfig: PASS");
+        return true;
+      }
+    }
+    Logging.e(TAG, "verifyAudioConfig: FAILED");
+    return false;
+  }
+
+  @TargetApi(Build.VERSION_CODES.N)
+  // Returns true if device A parameters matches those of device B.
+  // TODO(henrika): can be improved by adding AudioDeviceInfo#getAddress() but it requires API 29.
+  private static boolean checkDeviceMatch(AudioDeviceInfo devA, AudioDeviceInfo devB) {
+    return (devA.getId() == devB.getId() && (devA.getType() == devB.getType()));
+  }
+
+  private static String audioStateToString(int state) {
+    switch (state) {
+      case WebRtcAudioRecord.AUDIO_RECORD_START:
+        return "START";
+      case WebRtcAudioRecord.AUDIO_RECORD_STOP:
+        return "STOP";
+      default:
+        return "INVALID";
+    }
+  }
+
+  private static final AtomicInteger nextSchedulerId = new AtomicInteger(0);
+
+  static ScheduledExecutorService newDefaultScheduler() {
+    AtomicInteger nextThreadId = new AtomicInteger(0);
+    return Executors.newScheduledThreadPool(0, new ThreadFactory() {
+      /**
+       * Constructs a new {@code Thread}
+       */
+      @Override
+      public Thread newThread(Runnable r) {
+        Thread thread = Executors.defaultThreadFactory().newThread(r);
+        thread.setName(String.format("WebRtcAudioRecordScheduler-%s-%s",
+            nextSchedulerId.getAndIncrement(), nextThreadId.getAndIncrement()));
+        return thread;
+      }
+    });
+  }
+}
