@@ -491,6 +491,13 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string peerConnectionId = findString(params, "peerConnectionId");
     RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
     if (pc == nullptr) {
+      if (IsPeerConnectionDisposed(peerConnectionId)) {
+        // The dispose handler already closed the native connection and
+        // released the observer; close() only needs to clear the id.
+        RemovePeerConnectionForId(peerConnectionId);
+        result->Success();
+        return;
+      }
       result->Error("peerConnectionCloseFailed",
                     "peerConnectionClose() peerConnection is null");
       return;

@@ -268,6 +268,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
 
     bool wait_for_stream_change = false;
     bool log_resolution_change = false;
+    bool clear_dropping_after_frame = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) {
@@ -279,9 +280,11 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
         ++stats_.dropped;
         return;
       }
-      if (width <= 0 || height <= 0) {
+      if ((width <= 0 || height <= 0) && !is_key_frame) {
         // Delta frames report 0x0; reuse the size of the last relayed frame,
-        // otherwise CreateEncoded() drops every delta frame.
+        // otherwise CreateEncoded() drops every delta frame. A keyframe
+        // reporting 0x0 keeps width/height 0 so CreateEncoded() parses its
+        // SPS instead of reusing the previous stream's resolution.
         width = stats_.width;
         height = stats_.height;
       }
@@ -296,8 +299,9 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
         ++stats_.dropped;
         wait_for_stream_change = true;
       } else if (dropping_frames_ && is_key_frame) {
-        dropping_frames_ = false;
-        logged_resolution_change_ = false;
+        // Clear only after CreateEncoded() succeeds, so a keyframe whose
+        // resolution cannot be recovered keeps waiting for the next one.
+        clear_dropping_after_frame = true;
       }
     }
     if (wait_for_stream_change) {
@@ -322,6 +326,12 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
         if (!logged_create_failed_) {
           logged_create_failed_ = true;
           log_create_failed = true;
+        }
+        if (is_key_frame) {
+          // Keep waiting for a keyframe with a recoverable resolution instead
+          // of falling back to the previous stream's size.
+          dropping_frames_ = true;
+          logged_resolution_change_ = true;
         }
       }
       if (log_create_failed) {
@@ -351,6 +361,10 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) {
         return;
+      }
+      if (clear_dropping_after_frame) {
+        dropping_frames_ = false;
+        logged_resolution_change_ = false;
       }
       if (!seen_key_frame_) {
         if (!is_key_frame) {
@@ -878,8 +892,11 @@ struct FlutterEncodedRelay::RelayState {
   scoped_refptr<RTCAudioSource> audio_source;
   scoped_refptr<EncodedRelayFrameObserver> observer;
   std::shared_ptr<RelaySink> sink;
-  std::vector<scoped_refptr<RTCVideoTrack>> tracks;
-  std::vector<scoped_refptr<RTCAudioTrack>> audio_tracks;
+  // Track ids only: the tracks are owned by local_tracks_ until the app
+  // disposes the stream/track, and keeping strong refs here would retain
+  // disposed tracks until the relay itself ends.
+  std::vector<std::string> track_ids;
+  std::vector<std::string> audio_track_ids;
 };
 
 #else
@@ -1301,9 +1318,9 @@ void FlutterEncodedRelay::GetDisplayMediaFromEncodedRelay(
       result->Error("GetDisplayMediaFailed", "relay ended");
       return;
     }
-    it->second->tracks.push_back(track);
+    it->second->track_ids.push_back(track->id().std_string());
     if (audio_track.get()) {
-      it->second->audio_tracks.push_back(audio_track);
+      it->second->audio_track_ids.push_back(audio_track->id().std_string());
     }
   }
 
@@ -1399,34 +1416,30 @@ void FlutterEncodedRelay::DisposeRelay(const std::string& relay_id,
   }
 
   if (notify && base_->event_channel()) {
-    for (const scoped_refptr<RTCVideoTrack>& track : state->tracks) {
-      if (!track.get()) {
-        continue;
+    auto signal_track_ended = [this](const std::string& track_id) {
+      auto it = base_->local_tracks_.find(track_id);
+      if (it == base_->local_tracks_.end() || !it->second.get()) {
+        // The app already disposed the stream/track; do not retain or signal
+        // a track that no longer exists.
+        return;
       }
-      track->set_enabled(false);
+      it->second->set_enabled(false);
       EncodableMap event;
       event[EncodableValue("event")] =
           EncodableValue("onDesktopCaptureEnded");
-      event[EncodableValue("trackId")] =
-          EncodableValue(track->id().std_string());
+      event[EncodableValue("trackId")] = EncodableValue(track_id);
       base_->event_channel()->Success(EncodableValue(event));
+    };
+    for (const std::string& track_id : state->track_ids) {
+      signal_track_ended(track_id);
     }
-    for (const scoped_refptr<RTCAudioTrack>& track : state->audio_tracks) {
-      if (!track.get()) {
-        continue;
-      }
-      track->set_enabled(false);
-      EncodableMap event;
-      event[EncodableValue("event")] =
-          EncodableValue("onDesktopCaptureEnded");
-      event[EncodableValue("trackId")] =
-          EncodableValue(track->id().std_string());
-      base_->event_channel()->Success(EncodableValue(event));
+    for (const std::string& track_id : state->audio_track_ids) {
+      signal_track_ended(track_id);
     }
   }
 
-  state->tracks.clear();
-  state->audio_tracks.clear();
+  state->track_ids.clear();
+  state->audio_track_ids.clear();
   state->observer = nullptr;
   state->source = nullptr;
   state->audio_source = nullptr;

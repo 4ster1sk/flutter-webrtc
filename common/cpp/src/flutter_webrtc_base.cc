@@ -134,6 +134,10 @@ RTCPeerConnection* FlutterWebRTCBase::PeerConnectionForId(
   return nullptr;
 }
 
+bool FlutterWebRTCBase::IsPeerConnectionDisposed(const std::string& id) const {
+  return disposed_peer_connections_.count(id) != 0;
+}
+
 void FlutterWebRTCBase::MarkPeerConnectionDisposed(const std::string& id) {
   if (disposed_peer_connections_.count(id) != 0) {
     return;

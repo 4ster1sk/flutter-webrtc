@@ -407,4 +407,22 @@ void main() {
     expect(events.whereType<EncodedRelayEnded>(), hasLength(1));
     await subscription.cancel();
   });
+
+  test('dispose after a native ended event tolerates a removed event channel',
+      () async {
+    final relay = await createRelay();
+    relay.eventListener(<dynamic, dynamic>{'event': 'ended'});
+    // Once the relay ends natively, its stream handler is removed. Cancelling
+    // the Dart subscription afterwards would report MissingPluginException.
+    relayEventChannel.setMockMethodCallHandler((MethodCall methodCall) async {
+      throw MissingPluginException(
+        'No implementation found for method ${methodCall.method}',
+      );
+    });
+
+    await relay.dispose();
+
+    expect(calls.where((call) => call == 'relayEvent:cancel'), isEmpty);
+    expect(disposeArguments, <String, dynamic>{'relayId': _relayId});
+  });
 }

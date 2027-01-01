@@ -35,6 +35,7 @@ class EncodedRelay {
   StreamSubscription<dynamic>? _eventSubscription;
   bool _disposed = false;
   bool _ended = false;
+  bool _endedByNative = false;
   bool _previewEnabled = false;
 
   /// Whether the native build includes encoded relay support.
@@ -216,7 +217,15 @@ class EncodedRelay {
       _events.add(const EncodedRelayEnded());
     }
 
-    await _eventSubscription?.cancel();
+    if (!_endedByNative) {
+      try {
+        await _eventSubscription?.cancel();
+      } on MissingPluginException {
+        // The native side already removed the relay event channel.
+      } on PlatformException {
+        // Ignore a closed event channel during teardown.
+      }
+    }
     _eventSubscription = null;
     await _events.close();
 
@@ -258,6 +267,7 @@ class EncodedRelay {
         );
         break;
       case 'ended':
+        _endedByNative = true;
         if (!_ended) {
           _ended = true;
           _events.add(const EncodedRelayEnded());

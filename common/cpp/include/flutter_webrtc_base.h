@@ -103,6 +103,8 @@ class FlutterWebRTCBase {
   // `peerConnectionDispose` keeps the map entry for a later
   // `peerConnectionClose`, but the native connection is already released:
   // disposed ids resolve to nullptr, which the handlers report as an error.
+  // peerConnectionClose checks this marker so it can still clean up the id.
+  bool IsPeerConnectionDisposed(const std::string& id) const;
   void MarkPeerConnectionDisposed(const std::string& id);
 
   void RemovePeerConnectionForId(const std::string& id);
