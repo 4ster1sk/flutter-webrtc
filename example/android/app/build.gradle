@@ -44,8 +44,9 @@ flutter {
 }
 
 dependencies {
-    // flutter_webrtc keeps the WebRTC SDK as an implementation dependency, so
-    // VideoProcessorSample needs it to see org.webrtc. Keep the version in step
-    // with android/build.gradle.
-    implementation 'io.github.webrtc-sdk:android:150.7871.09'
+    // flutter_webrtc keeps the (patched) WebRTC SDK AAR as an implementation
+    // dependency. VideoProcessorSample only needs org.webrtc at compile time;
+    // use compileOnly so the plugin's patched AAR is the only runtime copy.
+    // Keep the version in step with android/build.gradle.
+    compileOnly 'io.github.webrtc-sdk:android:150.7871.09'
 }
