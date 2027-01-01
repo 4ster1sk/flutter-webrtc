@@ -36,6 +36,16 @@ if(FLUTTER_WEBRTC_ENCODED_RELAY AND NOT LIBWEBRTC_ARCH STREQUAL "x64")
     "which is only built for linux x64")
 endif()
 
+# The process-global passthrough toggle
+# (libwebrtc::SetEncodedRelayPassthroughEnabled) was added to the wrapper after
+# the first encoded-relay artifact. Probe for its header so older artifacts
+# still build; without it the method is compiled as a no-op.
+set(FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE OFF)
+if(FLUTTER_WEBRTC_ENCODED_RELAY AND
+   EXISTS "${LIBWEBRTC_DIR}/include/rtc_encoded_relay_control.h")
+  set(FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE ON)
+endif()
+
 add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_data_channel.cc"
   "../common/cpp/src/flutter_data_packet_cryptor.cc"
@@ -75,6 +85,15 @@ set_target_properties(${PLUGIN_NAME} PROPERTIES
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 if(FLUTTER_WEBRTC_ENCODED_RELAY)
   target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_WEBRTC_ENCODED_RELAY)
+  if(FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE)
+    target_compile_definitions(${PLUGIN_NAME} PRIVATE
+      FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE)
+  else()
+    message(STATUS
+      "flutter_webrtc: libwebrtc lacks rtc_encoded_relay_control.h; "
+      "encodedRelaySetPassthroughEnabled will be a no-op until the "
+      "libwebrtc-wrapper artifact is updated")
+  endif()
 endif()
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"

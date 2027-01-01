@@ -17,7 +17,11 @@ namespace flutter_webrtc_plugin {
 // needs the encoded-frame observers from the libwebrtc-wrapper
 // whip-relay-poc branch, the source side needs RTCVideoFrame::CreateEncoded,
 // and the audio side needs the carrier helpers in
-// include/rtc_passthrough_audio.h.
+// include/rtc_passthrough_audio.h. encodedRelaySetPassthroughEnabled calls
+// libwebrtc::SetEncodedRelayPassthroughEnabled() from
+// include/rtc_encoded_relay_control.h when the build defines
+// FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE (CMake probes for that header). With an
+// older wrapper artifact the method succeeds as a documented no-op.
 //
 // The implementation is compiled only when FLUTTER_WEBRTC_ENCODED_RELAY is
 // defined. Without it the class still exists so FlutterWebRTC can dispatch
@@ -75,6 +79,9 @@ class FlutterEncodedRelay {
   // Named away from any helper of the same shape.
   void SetPreviewEnabledMethod(const EncodableMap& params,
                                std::unique_ptr<MethodResultProxy> result);
+  // Process-global switch for the libwebrtc passthrough encoder factories.
+  void SetPassthroughEnabledMethod(const EncodableMap& params,
+                                   std::unique_ptr<MethodResultProxy> result);
   void DisposeRelayMethod(const EncodableMap& params,
                           std::unique_ptr<MethodResultProxy> result);
 

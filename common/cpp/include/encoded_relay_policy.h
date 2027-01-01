@@ -90,6 +90,21 @@ inline uint32_t PacedFrameIntervalTicks(uint32_t interval_ticks,
   return scaled < 90u ? 90u : scaled;
 }
 
+// Returns true when queueing another encoded video frame of `incoming_bytes`
+// would exceed either the frame-count or byte-size limit of the relay's video
+// queue. An empty queue never overflows so a single frame larger than the byte
+// cap can still be forwarded; the next frame then triggers the overflow.
+inline bool ShouldOverflowVideoQueue(size_t queued_frames,
+                                     size_t queued_bytes,
+                                     size_t incoming_bytes,
+                                     size_t max_frames,
+                                     size_t max_bytes) {
+  if (queued_frames == 0) return false;
+  if (queued_frames >= max_frames) return true;
+  if (incoming_bytes > max_bytes) return true;
+  return queued_bytes > max_bytes - incoming_bytes;
+}
+
 // Converts a cumulative number of 90 kHz RTP ticks to microseconds, rounded to
 // the nearest microsecond. Pacing from a cumulative tick total avoids the drift
 // of rounding every frame interval separately.

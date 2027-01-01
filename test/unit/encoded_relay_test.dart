@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -30,10 +31,12 @@ void main() {
   Map<dynamic, dynamic>? statsArguments;
   Map<dynamic, dynamic>? keyFrameArguments;
   Map<dynamic, dynamic>? previewArguments;
+  Map<dynamic, dynamic>? passthroughArguments;
   Map<dynamic, dynamic>? disposeArguments;
   bool supported = true;
   bool failSupportCheck = false;
   bool failSetPreview = false;
+  bool failSetPassthrough = false;
   Map<String, dynamic> stats = <String, dynamic>{
     'frames': 10,
     'keyFrames': 1,
@@ -51,10 +54,12 @@ void main() {
     statsArguments = null;
     keyFrameArguments = null;
     previewArguments = null;
+    passthroughArguments = null;
     disposeArguments = null;
     supported = true;
     failSupportCheck = false;
     failSetPreview = false;
+    failSetPassthrough = false;
 
     methodChannel.setMockMethodCallHandler((MethodCall methodCall) async {
       calls.add(methodCall.method);
@@ -84,6 +89,15 @@ void main() {
             );
           }
           previewArguments = arguments as Map<dynamic, dynamic>;
+          return null;
+        case 'encodedRelaySetPassthroughEnabled':
+          if (failSetPassthrough) {
+            throw PlatformException(
+              code: 'encodedRelaySetPassthroughEnabledFailed',
+              message: 'enabled must be a bool',
+            );
+          }
+          passthroughArguments = arguments as Map<dynamic, dynamic>;
           return null;
         case 'disposeEncodedRelay':
           disposeArguments = arguments as Map<dynamic, dynamic>;
@@ -154,6 +168,34 @@ void main() {
   test('isSupported maps a platform failure to false', () async {
     failSupportCheck = true;
     expect(await EncodedRelay.isSupported(), isFalse);
+  });
+
+  test('setPassthroughEnabled passes the enabled flag', () async {
+    await EncodedRelay.setPassthroughEnabled(true);
+    expect(passthroughArguments, <String, dynamic>{'enabled': true});
+
+    await EncodedRelay.setPassthroughEnabled(false);
+    expect(passthroughArguments, <String, dynamic>{'enabled': false});
+  });
+
+  test('setPassthroughEnabled throws UnsupportedError when unsupported',
+      () async {
+    supported = false;
+
+    await expectLater(
+      EncodedRelay.setPassthroughEnabled(true),
+      throwsA(isA<UnsupportedError>()),
+    );
+    expect(calls, isNot(contains('encodedRelaySetPassthroughEnabled')));
+  });
+
+  test('setPassthroughEnabled reports a platform failure', () async {
+    failSetPassthrough = true;
+
+    await expectLater(
+      EncodedRelay.setPassthroughEnabled(true),
+      throwsA(isA<String>()),
+    );
   });
 
   test('create passes the peer connection and receiver ids', () async {
@@ -375,6 +417,10 @@ void main() {
       ),
       throwsA(isA<UnsupportedError>()),
     );
+    await expectLater(
+      web.EncodedRelay.setPassthroughEnabled(true),
+      throwsA(isA<UnsupportedError>()),
+    );
   });
 
   test('dispose emits ended, cancels the subscription, and is idempotent',
@@ -408,21 +454,57 @@ void main() {
     await subscription.cancel();
   });
 
-  test('dispose after a native ended event tolerates a removed event channel',
+  test('dispose after a native ended event still cancels the subscription',
       () async {
     final relay = await createRelay();
+    final events = <EncodedRelayEvent>[];
+    final subscription = relay.events.listen(events.add);
+
     relay.eventListener(<dynamic, dynamic>{'event': 'ended'});
-    // Once the relay ends natively, its stream handler is removed. Cancelling
-    // the Dart subscription afterwards would report MissingPluginException.
+    // Once the relay ends natively, its stream handler is removed. Flutter's
+    // EventChannel onCancel catches the failed "cancel" call and reports it
+    // through FlutterError instead of throwing; dispose still attempts it.
+    final reported = <FlutterErrorDetails>[];
+    final previousOnError = FlutterError.onError;
+    FlutterError.onError = reported.add;
+    addTearDown(() => FlutterError.onError = previousOnError);
     relayEventChannel.setMockMethodCallHandler((MethodCall methodCall) async {
+      calls.add('relayEvent:${methodCall.method}');
       throw MissingPluginException(
         'No implementation found for method ${methodCall.method}',
       );
     });
 
     await relay.dispose();
+    await Future<void>.delayed(Duration.zero);
 
-    expect(calls.where((call) => call == 'relayEvent:cancel'), isEmpty);
+    expect(calls.where((call) => call == 'relayEvent:cancel'), hasLength(1));
     expect(disposeArguments, <String, dynamic>{'relayId': _relayId});
+    expect(events.whereType<EncodedRelayEnded>(), hasLength(1));
+    expect(reported, hasLength(1));
+    expect(reported.single.exception, isA<MissingPluginException>());
+    await subscription.cancel();
+  });
+
+  test(
+      'dispose after a native ended event completes when cancel reports an '
+      'error', () async {
+    final relay = await createRelay();
+    relay.eventListener(<dynamic, dynamic>{'event': 'ended'});
+    final reported = <FlutterErrorDetails>[];
+    final previousOnError = FlutterError.onError;
+    FlutterError.onError = reported.add;
+    addTearDown(() => FlutterError.onError = previousOnError);
+    relayEventChannel.setMockMethodCallHandler((MethodCall methodCall) async {
+      calls.add('relayEvent:${methodCall.method}');
+      throw PlatformException(code: 'error', message: 'channel closed');
+    });
+
+    await relay.dispose();
+
+    expect(calls.where((call) => call == 'relayEvent:cancel'), hasLength(1));
+    expect(disposeArguments, <String, dynamic>{'relayId': _relayId});
+    expect(reported, hasLength(1));
+    expect(reported.single.exception, isA<PlatformException>());
   });
 }

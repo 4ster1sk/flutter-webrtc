@@ -147,6 +147,23 @@ TEST(PacedFrameIntervalTicks, clampsScaledIntervalToOneMillisecond) {
   EXPECT_EQ(PacedFrameIntervalTicks(150, 20), 90u);
 }
 
+TEST(ShouldOverflowVideoQueue, emptyQueueNeverOverflows) {
+  // A single huge key frame is still forwarded; the next frame drops it.
+  EXPECT_FALSE(ShouldOverflowVideoQueue(0, 0, 2000, 120, 1000));
+  EXPECT_FALSE(ShouldOverflowVideoQueue(0, 0, 0, 120, 1000));
+}
+
+TEST(ShouldOverflowVideoQueue, frameCountCapOverflows) {
+  EXPECT_FALSE(ShouldOverflowVideoQueue(119, 100, 10, 120, 1000));
+  EXPECT_TRUE(ShouldOverflowVideoQueue(120, 100, 10, 120, 1000));
+}
+
+TEST(ShouldOverflowVideoQueue, byteCapOverflows) {
+  EXPECT_FALSE(ShouldOverflowVideoQueue(1, 900, 100, 120, 1000));
+  EXPECT_TRUE(ShouldOverflowVideoQueue(1, 901, 100, 120, 1000));
+  EXPECT_TRUE(ShouldOverflowVideoQueue(1, 1, 1001, 120, 1000));
+}
+
 }  // namespace
 }  // namespace relay_policy
 }  // namespace flutter_webrtc_plugin

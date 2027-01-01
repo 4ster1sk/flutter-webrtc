@@ -35,7 +35,6 @@ class EncodedRelay {
   StreamSubscription<dynamic>? _eventSubscription;
   bool _disposed = false;
   bool _ended = false;
-  bool _endedByNative = false;
   bool _previewEnabled = false;
 
   /// Whether the native build includes encoded relay support.
@@ -52,6 +51,32 @@ class EncodedRelay {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  /// Enables or disables the libwebrtc passthrough encoder factories used by
+  /// encoded relays.
+  ///
+  /// This is a process-global switch and defaults to off. When enabled, the
+  /// H.264 video and Opus audio encoder factories advertise the relay
+  /// passthrough formats, so ordinary camera/screen H.264 and microphone Opus
+  /// streams can also be routed through them; turn it on only while a relay
+  /// needs it. On older libwebrtc-wrapper artifacts that lack the toggle the
+  /// native call succeeds as a no-op. Throws [UnsupportedError] when the
+  /// native build or platform does not include encoded relay support.
+  static Future<void> setPassthroughEnabled(bool enabled) async {
+    if (!await isSupported()) {
+      throw UnsupportedError(
+        'EncodedRelay is not supported by this build or platform',
+      );
+    }
+    try {
+      await WebRTC.invokeMethod(
+        'encodedRelaySetPassthroughEnabled',
+        <String, dynamic>{'enabled': enabled},
+      );
+    } on PlatformException catch (e) {
+      throw 'Unable to EncodedRelay::setPassthroughEnabled: ${e.message}';
     }
   }
 
@@ -217,15 +242,12 @@ class EncodedRelay {
       _events.add(const EncodedRelayEnded());
     }
 
-    if (!_endedByNative) {
-      try {
-        await _eventSubscription?.cancel();
-      } on MissingPluginException {
-        // The native side already removed the relay event channel.
-      } on PlatformException {
-        // Ignore a closed event channel during teardown.
-      }
-    }
+    // Always cancel the Dart subscription, even after the native side sent
+    // "ended" and removed its stream handler: otherwise the subscription keeps
+    // the broadcast stream controller and its listener alive. EventChannel's
+    // onCancel catches a failed "cancel" call itself and reports it through
+    // FlutterError, so dispose does not need to catch it here.
+    await _eventSubscription?.cancel();
     _eventSubscription = null;
     await _events.close();
 
@@ -267,7 +289,6 @@ class EncodedRelay {
         );
         break;
       case 'ended':
-        _endedByNative = true;
         if (!_ended) {
           _ended = true;
           _events.add(const EncodedRelayEnded());

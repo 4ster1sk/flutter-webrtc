@@ -10,6 +10,15 @@
   key-frame requests, and the opt-in receiver preview decode toggle. Other
   targets report unsupported. `initialize()` now accepts raw `fieldTrials` on
   Windows/Linux desktop.
+* feat(linux/x64): add `EncodedRelay.setPassthroughEnabled(bool)` to toggle the
+  libwebrtc passthrough encoder factories at runtime. With the temporary
+  libwebrtc-wrapper pin that lacks `rtc_encoded_relay_control.h` the method is
+  a no-op; update the pin in `third_party/libwebrtc_version.ini` once the new
+  artifact is published to enable the toggle.
+* fix(linux/x64): always cancel the encoded relay event subscription on
+  dispose, even after the native `ended` event, and bound the queued encoded
+  video frames by total bytes in addition to the frame count. Audio carriers
+  wake the audio loop as soon as they are queued.
 
 [1.7.0] - 2026-11-27
 

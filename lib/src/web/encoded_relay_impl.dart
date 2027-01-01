@@ -9,6 +9,10 @@ import '../encoded_relay.dart';
 class EncodedRelay {
   static Future<bool> isSupported() async => false;
 
+  static Future<void> setPassthroughEnabled(bool enabled) async {
+    throw UnsupportedError('EncodedRelay is not supported on the web');
+  }
+
   static Future<EncodedRelay> create(
     RTCPeerConnection pc,
     RTCRtpReceiver receiver, {

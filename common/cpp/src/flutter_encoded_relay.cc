@@ -34,6 +34,9 @@
 #include "rtc_video_frame.h"
 #include "rtc_video_source.h"
 #include "rtc_video_track.h"
+#if defined(FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE)
+#include "rtc_encoded_relay_control.h"
+#endif
 #endif
 
 namespace flutter_webrtc_plugin {
@@ -44,6 +47,7 @@ bool IsEncodedRelayMethodName(const std::string& name) {
   return name == "createEncodedRelay" || name == "encodedRelayGetStats" ||
          name == "encodedRelayRequestKeyFrame" ||
          name == "encodedRelaySetPreviewEnabled" ||
+         name == "encodedRelaySetPassthroughEnabled" ||
          name == "disposeEncodedRelay";
 }
 
@@ -127,6 +131,10 @@ RelayDebugConfig ReadRelayDebugConfig() {
 }
 
 constexpr size_t kMaxQueuedVideoFrames = 120;
+// Bound the memory held by queued encoded frames independently of the frame
+// count: large key frames and high-bitrate streams can be much bigger than
+// average deltas. 16 MiB covers several seconds at typical 1080p bitrates.
+constexpr size_t kMaxQueuedVideoBytes = 16 * 1024 * 1024;
 
 // Samples of one Opus frame at 48 kHz from the TOC configuration; 0 unknown.
 int OpusFrameSamples(uint8_t config) {
@@ -172,6 +180,7 @@ struct PendingVideoFrame {
   scoped_refptr<RTCVideoFrame> frame;
   uint32_t rtp_timestamp;
   uint64_t generation;
+  size_t bytes;
 };
 
 class RelaySink;
@@ -375,11 +384,14 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
         send_first_key_frame = true;
       }
 
-      if (video_frames_.size() >= kMaxQueuedVideoFrames) {
+      if (relay_policy::ShouldOverflowVideoQueue(
+              video_frames_.size(), queued_video_bytes_, frame_size,
+              kMaxQueuedVideoFrames, kMaxQueuedVideoBytes)) {
         queue_overflow = true;
         queue_overflow_count = ++queue_overflow_count_;
         dropped_queued = video_frames_.size();
         video_frames_.clear();
+        queued_video_bytes_ = 0;
         ++video_generation_;
         stats_.dropped += static_cast<int64_t>(dropped_queued);
         if (!is_key_frame) {
@@ -412,8 +424,10 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
           stats_.height = frame_height;
           send_resolution = true;
         }
-        video_frames_.push_back(
-            PendingVideoFrame{frame, rtp_timestamp, video_generation_});
+        video_frames_.push_back(PendingVideoFrame{frame, rtp_timestamp,
+                                                  video_generation_,
+                                                  frame_size});
+        queued_video_bytes_ += frame_size;
         if (video_frames_.size() > debug_max_queue_) {
           debug_max_queue_ = video_frames_.size();
         }
@@ -424,9 +438,10 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       if (queue_overflow_count == 1 || (queue_overflow_count % 100 == 0) ||
           debug_config_.enabled) {
         std::cerr << "[encoded relay " << relay_id_
-                  << "] video queue reached limit (" << kMaxQueuedVideoFrames
-                  << "); dropped " << dropped_queued
-                  << " queued frames and "
+                  << "] video queue reached limit (frames="
+                  << kMaxQueuedVideoFrames
+                  << ", bytes=" << kMaxQueuedVideoBytes << "); dropped "
+                  << dropped_queued << " queued frames and "
                   << (request_key_frame_after_overflow
                           ? "waiting for next key frame"
                           : "resuming from incoming key frame")
@@ -522,24 +537,30 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       carriers.push_back(std::move(unit));
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) {
-      return;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopped_) {
+        return;
+      }
+      ++stats_.audio_packets;
+      constexpr size_t kMaxQueuedUnits = 100;  // one second of audio
+      while (audio_units_.size() + carriers.size() > kMaxQueuedUnits &&
+             !audio_units_.empty()) {
+        audio_units_.pop_front();
+        ++stats_.audio_dropped;
+      }
+      if (audio_units_.size() + carriers.size() > kMaxQueuedUnits) {
+        ++stats_.audio_dropped;
+        return;
+      }
+      for (std::vector<int16_t>& unit : carriers) {
+        audio_units_.push_back(std::move(unit));
+      }
     }
-    ++stats_.audio_packets;
-    constexpr size_t kMaxQueuedUnits = 100;  // one second of audio
-    while (audio_units_.size() + carriers.size() > kMaxQueuedUnits &&
-           !audio_units_.empty()) {
-      audio_units_.pop_front();
-      ++stats_.audio_dropped;
-    }
-    if (audio_units_.size() + carriers.size() > kMaxQueuedUnits) {
-      ++stats_.audio_dropped;
-      return;
-    }
-    for (std::vector<int16_t>& unit : carriers) {
-      audio_units_.push_back(std::move(unit));
-    }
+    // Wake AudioLoop right away when it is idle instead of letting it sleep
+    // until its next 10 ms tick. When carriers are already queued the loop
+    // keeps waiting for the pacing deadline.
+    audio_cv_.notify_one();
   }
 
   void WaitForKeyFrame() {
@@ -550,6 +571,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       logged_resolution_change_ = false;
       ++video_generation_;
       video_frames_.clear();
+      queued_video_bytes_ = 0;
     }
     video_cv_.notify_all();
   }
@@ -579,6 +601,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       audio_source_ = nullptr;
       key_frame_requester_ = nullptr;
       video_frames_.clear();
+      queued_video_bytes_ = 0;
       ++video_generation_;
       audio_units_.clear();
     }
@@ -643,6 +666,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
           }
           PendingVideoFrame& next = video_frames_.front();
           if (next.generation != generation) {
+            queued_video_bytes_ -= next.bytes;
             video_frames_.pop_front();
             continue;
           }
@@ -669,6 +693,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
             }
           }
           pending = std::move(next);
+          queued_video_bytes_ -= pending.bytes;
           video_frames_.pop_front();
           break;
         }
@@ -714,14 +739,37 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
       scoped_refptr<RTCAudioSource> source;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (stopped_) {
-          return;
+        while (true) {
+          if (stopped_) {
+            return;
+          }
+          if (audio_units_.empty()) {
+            // Idle: wait for a carrier (notified by OnEncodedAudioFrame)
+            // instead of polling until the next 10 ms tick.
+            audio_cv_.wait(lock, [this]() {
+              return stopped_ || !audio_units_.empty();
+            });
+            if (stopped_) {
+              return;
+            }
+            // Keep at least 10 ms spacing from the previous carrier. After a
+            // true idle gap next is already in the past, so rebase it to now
+            // and send immediately; otherwise the deadline stays in place.
+            next = std::max(next, Clock::now());
+          }
+          const auto now = Clock::now();
+          if (now >= next) {
+            unit = std::move(audio_units_.front());
+            audio_units_.pop_front();
+            source = audio_source_;
+            break;
+          }
+          // A carrier is queued but the previous one was sent less than
+          // 10 ms ago: wait for the pacing deadline. Enqueue notifications
+          // must not shorten the interval, so the predicate only checks stop.
+          audio_cv_.wait_until(lock, next,
+                               [this]() { return stopped_; });
         }
-        if (!audio_units_.empty()) {
-          unit = std::move(audio_units_.front());
-          audio_units_.pop_front();
-        }
-        source = audio_source_;
       }
 
       if (!unit.empty() && source.get()) {
@@ -730,18 +778,14 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
             static_cast<int>(passthrough_audio::kCarrierSampleRateHz), 1,
             passthrough_audio::kCarrierSamplesPer10Ms);
       }
-      // Push at most one carrier per 10 ms. When nothing arrived the send
-      // stream keeps its timestamps, so the next packet resumes where the
-      // relay stopped instead of compressing the timeline.
+      // Push at most one carrier per 10 ms. Idle ticks do not call
+      // CaptureFrame, so the send stream keeps its timestamps and the next
+      // packet resumes where the relay stopped instead of compressing the
+      // timeline.
       next += std::chrono::milliseconds(10);
       const auto now = Clock::now();
       if (now > next + std::chrono::milliseconds(200)) {
         next = now;
-      }
-      std::unique_lock<std::mutex> lock(mutex_);
-      audio_cv_.wait_until(lock, next, [this]() { return stopped_; });
-      if (stopped_) {
-        return;
       }
     }
   }
@@ -818,6 +862,7 @@ class RelaySink : public std::enable_shared_from_this<RelaySink> {
   std::condition_variable video_cv_;
   std::thread video_thread_;
   std::deque<PendingVideoFrame> video_frames_;
+  size_t queued_video_bytes_ = 0;
   uint64_t video_generation_ = 0;
 
   bool stopped_ = false;
@@ -951,6 +996,8 @@ bool FlutterEncodedRelay::HandleEncodedRelayMethodCall(
     RequestKeyFrame(params, std::move(result));
   } else if (name == "encodedRelaySetPreviewEnabled") {
     SetPreviewEnabledMethod(params, std::move(result));
+  } else if (name == "encodedRelaySetPassthroughEnabled") {
+    SetPassthroughEnabledMethod(params, std::move(result));
   } else if (name == "disposeEncodedRelay") {
     DisposeRelayMethod(params, std::move(result));
   }
@@ -1208,6 +1255,33 @@ void FlutterEncodedRelay::SetPreviewEnabledMethod(
     // a moment and can briefly look broken until one arrives.
     receiver->RequestKeyFrame();
   }
+  result->Success();
+#else
+  (void)params;
+  result->Error("EncodedRelayUnsupported",
+                "This build does not include encoded relay support");
+#endif
+}
+
+void FlutterEncodedRelay::SetPassthroughEnabledMethod(
+    const EncodableMap& params,
+    std::unique_ptr<MethodResultProxy> result) {
+#if defined(FLUTTER_WEBRTC_ENCODED_RELAY)
+  auto enabled_it = params.find(EncodableValue("enabled"));
+  if (enabled_it == params.end() || !TypeIs<bool>(enabled_it->second)) {
+    result->Error("encodedRelaySetPassthroughEnabledFailed",
+                  "enabled must be a bool");
+    return;
+  }
+  const bool enabled = GetValue<bool>(enabled_it->second);
+#if defined(FLUTTER_WEBRTC_HAS_PASSTHROUGH_TOGGLE)
+  libwebrtc::SetEncodedRelayPassthroughEnabled(enabled);
+#else
+  // Older libwebrtc-wrapper artifacts predate rtc_encoded_relay_control.h and
+  // have no toggle. Accept the call as a no-op so the Dart API still works
+  // until the artifact pin is updated.
+  (void)enabled;
+#endif
   result->Success();
 #else
   (void)params;
