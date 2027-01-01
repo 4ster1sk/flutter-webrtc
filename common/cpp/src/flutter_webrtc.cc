@@ -1410,11 +1410,14 @@ void FlutterWebRTC::HandleMethodCall(
     }
     const EncodableMap params =
         GetValue<EncodableMap>(*method_call.arguments());
-    std::string severityStr = findString(params, "severity");
-    if (severityStr.empty() == false) {
-      RTCLoggingSeverity severity = str2LogSeverity(severityStr);
-      initLoggerCallback(severity);
+    const std::string severityStr = findString(params, "severity");
+    if (severityStr.empty()) {
+      result->Error("Bad Arguments", "severity is required");
+      return;
     }
+    RTCLoggingSeverity severity = str2LogSeverity(severityStr);
+    initLoggerCallback(severity);
+    result->Success();
   } else {
     if (HandleEncodedRelayMethodCall(method_call, std::move(result),
                                      &result)) {
