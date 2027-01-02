@@ -7,6 +7,7 @@
 
 #include "flutter_common.h"
 #include "flutter_webrtc_base.h"
+#include "miniaudio_device_capturer.h"
 #include "rnnoise_mic_capturer.h"
 
 namespace flutter_webrtc_plugin {
@@ -59,10 +60,13 @@ class FlutterMediaStream {
 
  private:
   void StopRnnoiseCapturer(const std::string& track_id);
+  void StopCustomAudioCapturer(const std::string& track_id);
 
   FlutterWebRTCBase* base_;
   std::map<std::string, std::unique_ptr<RnnoiseMicCapturer>>
       rnnoise_capturers_;
+  std::map<std::string, std::unique_ptr<CustomAudioDeviceCapturer>>
+      custom_audio_capturers_;
 };
 
 }  // namespace flutter_webrtc_plugin

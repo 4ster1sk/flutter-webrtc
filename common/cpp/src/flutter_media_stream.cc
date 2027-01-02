@@ -41,6 +41,10 @@ FlutterMediaStream::~FlutterMediaStream() {
     if (kv.second) kv.second->Stop();
   }
   rnnoise_capturers_.clear();
+  for (auto& kv : custom_audio_capturers_) {
+    if (kv.second) kv.second->Stop();
+  }
+  custom_audio_capturers_.clear();
 }
 
 void FlutterMediaStream::StopRnnoiseCapturer(const std::string& track_id) {
@@ -48,6 +52,14 @@ void FlutterMediaStream::StopRnnoiseCapturer(const std::string& track_id) {
   if (it != rnnoise_capturers_.end()) {
     if (it->second) it->second->Stop();
     rnnoise_capturers_.erase(it);
+  }
+}
+
+void FlutterMediaStream::StopCustomAudioCapturer(const std::string& track_id) {
+  auto it = custom_audio_capturers_.find(track_id);
+  if (it != custom_audio_capturers_.end()) {
+    if (it->second) it->second->Stop();
+    custom_audio_capturers_.erase(it);
   }
 }
 
@@ -188,6 +200,8 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
                                       EncodableMap& params) {
   bool enable_audio = false;
   bool use_rnnoise = false;
+  bool use_custom_capture = false;
+  int channel_count = 2;
   double input_gain_db = 0.0;
   scoped_refptr<RTCMediaConstraints> audioConstraints;
   RTCAudioOptions audio_options;
@@ -225,6 +239,29 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
       audio_options.highpass_filter = getAudioProcessingFlag(
           localMap, {"highpassFilter", "googHighpassFilter"}, false);
       use_rnnoise = getAudioProcessingFlag(localMap, {"rnnoise"}, false);
+      use_custom_capture =
+          getAudioProcessingFlag(localMap, {"customCapture"}, false);
+      auto cit = localMap.find(EncodableValue("channelCount"));
+      if (cit != localMap.end()) {
+        int32_t requested_channels = 0;
+        bool has_channels = false;
+        if (TypeIs<int32_t>(cit->second)) {
+          requested_channels = GetValue<int32_t>(cit->second);
+          has_channels = true;
+        } else if (TypeIs<EncodableMap>(cit->second)) {
+          const EncodableMap& inner = GetValue<EncodableMap>(cit->second);
+          auto idealIt = inner.find(EncodableValue("ideal"));
+          if (idealIt != inner.end() && TypeIs<int32_t>(idealIt->second)) {
+            requested_channels = GetValue<int32_t>(idealIt->second);
+            has_channels = true;
+          }
+        }
+        if (has_channels) {
+          channel_count = requested_channels < 1
+                              ? 1
+                              : (requested_channels > 2 ? 2 : requested_channels);
+        }
+      }
       auto git = localMap.find(EncodableValue("inputGainDb"));
       if (git != localMap.end()) {
         if (TypeIs<double>(git->second)) {
@@ -240,6 +277,65 @@ void FlutterMediaStream::GetUserAudio(const EncodableMap& constraints,
   // deviceId
 
   if (enable_audio) {
+    // customCapture: true は RNNoise / 入力ゲイン指定の有無に関わらず専用の
+    // MiniaudioDeviceCapturer 経路のみを使い、RNNoise / 標準 ADM 経路へは
+    // 決してフォールスルーしない（DSP とゲインは適用しない）。
+    if (use_custom_capture) {
+      auto custom_capturer =
+          CreateCustomAudioDeviceCapturer(sourceId, channel_count);
+      if (custom_capturer) {
+        RTCAudioOptions custom_opts;
+        custom_opts.echo_cancellation = false;
+        custom_opts.noise_suppression = false;
+        custom_opts.auto_gain_control = false;
+        custom_opts.highpass_filter = false;
+        const std::string source_label =
+            "custom_audio_input_" + base_->GenerateUUID();
+        scoped_refptr<RTCAudioSource> source =
+            base_->factory_->CreateAudioSource(
+                source_label.c_str(), RTCAudioSource::SourceType::kCustom,
+                custom_opts);
+        std::string uuid = base_->GenerateUUID();
+        scoped_refptr<RTCAudioTrack> track =
+            base_->factory_->CreateAudioTrack(source, uuid.c_str());
+
+        if (custom_capturer->Start(source)) {
+          std::string track_id = track->id().std_string();
+          EncodableMap track_info;
+          track_info[EncodableValue("id")] = EncodableValue(track_id);
+          track_info[EncodableValue("label")] = EncodableValue(track_id);
+          track_info[EncodableValue("kind")] =
+              EncodableValue(track->kind().std_string());
+          track_info[EncodableValue("enabled")] =
+              EncodableValue(track->enabled());
+
+          EncodableMap settings;
+          settings[EncodableValue("deviceId")] =
+              EncodableValue(SanitizeUtf8ForFlutter(sourceId));
+          settings[EncodableValue("kind")] = EncodableValue("audioinput");
+          settings[EncodableValue("autoGainControl")] = EncodableValue(false);
+          settings[EncodableValue("echoCancellation")] = EncodableValue(false);
+          settings[EncodableValue("noiseSuppression")] = EncodableValue(false);
+          settings[EncodableValue("channelCount")] =
+              EncodableValue(channel_count);
+          settings[EncodableValue("latency")] = EncodableValue(0);
+          track_info[EncodableValue("settings")] = EncodableValue(settings);
+
+          EncodableList audioTracks;
+          audioTracks.push_back(EncodableValue(track_info));
+          params[EncodableValue("audioTracks")] = EncodableValue(audioTracks);
+          stream->AddTrack(track);
+          base_->local_tracks_[track_id] = track;
+          custom_audio_capturers_[track_id] = std::move(custom_capturer);
+          return;
+        }
+      }
+      // customCapture 失敗時は標準 ADM 経路へフォールバックせず空で返す
+      // （既定マイクや通話マイクの乗っ取りを防ぐ）。
+      params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
+      return;
+    }
+
     if (use_rnnoise || std::fabs(input_gain_db) > 0.05) {
       auto rnnoise_capturer =
           CreateRnnoiseMicCapturer(sourceId, use_rnnoise, input_gain_db);
@@ -449,6 +545,9 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
   int32_t height = toInt(heightValue, DEFAULT_HEIGHT);
   int32_t fps = toInt(fpsValue, DEFAULT_FPS);
 
+  if (nb_video_devices == 0)
+    return;
+
   for (int i = 0; i < nb_video_devices; i++) {
     base_->video_device_->GetDeviceName(i, strNameUTF8, 256, strGuidUTF8, 256);
     if (sourceId != "" &&
@@ -460,11 +559,12 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
     }
   }
 
-  if (nb_video_devices == 0)
-    return;
-
   if (!video_capturer.get()) {
-    base_->video_device_->GetDeviceName(0, strNameUTF8, 128, strGuidUTF8, 128);
+    // 明示指定されたデバイスが開けなかった場合は index 0（内蔵カメラ等）へ
+    // フォールバックせず失敗させる。
+    if (!sourceId.empty())
+      return;
+    base_->video_device_->GetDeviceName(0, strNameUTF8, 256, strGuidUTF8, 256);
     sourceId = SanitizeDeviceIdFromVideoBuffers(strNameUTF8, strGuidUTF8);
     video_capturer =
         base_->video_device_->Create(strNameUTF8, 0, width, height, fps);
@@ -543,12 +643,16 @@ void FlutterMediaStream::GetSources(std::unique_ptr<MethodResultProxy> result) {
   }
 
   int nb_video_devices = base_->video_device_->NumberOfDevices();
+  char strVideoNameUTF8[256] = {0};
+  char strVideoGuidUTF8[256] = {0};
   for (int i = 0; i < nb_video_devices; i++) {
-    base_->video_device_->GetDeviceName(i, strNameUTF8, 128, strGuidUTF8, 128);
+    base_->video_device_->GetDeviceName(i, strVideoNameUTF8, 256,
+                                        strVideoGuidUTF8, 256);
     EncodableMap video;
-    video[EncodableValue("label")] = EncodableValue(SanitizeLabel(strNameUTF8));
+    video[EncodableValue("label")] =
+        EncodableValue(SanitizeLabel(strVideoNameUTF8));
     video[EncodableValue("deviceId")] = EncodableValue(
-        SanitizeDeviceIdFromVideoBuffers(strNameUTF8, strGuidUTF8));
+        SanitizeDeviceIdFromVideoBuffers(strVideoNameUTF8, strVideoGuidUTF8));
     video[EncodableValue("facing")] = i == 1 ? "front" : "back";
     video[EncodableValue("kind")] = "videoinput";
     sources.push_back(EncodableValue(video));
@@ -683,6 +787,7 @@ void FlutterMediaStream::MediaStreamDispose(
   for (auto track : audio_tracks.std_vector()) {
     std::string tid = track->id().std_string();
     StopRnnoiseCapturer(tid);
+    StopCustomAudioCapturer(tid);
     stream->RemoveTrack(track);
     base_->local_tracks_.erase(tid);
   }
@@ -759,6 +864,7 @@ void FlutterMediaStream::MediaStreamTrackDispose(
     }
   }
   StopRnnoiseCapturer(track_id);
+  StopCustomAudioCapturer(track_id);
   base_->RemoveMediaTrackForId(track_id);
   result->Success();
 }
